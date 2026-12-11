@@ -64,6 +64,7 @@ export const STATUS_BG = {
 export const TABS = [
   { key: 'chief', label: '主页' },
   { key: 'tasks', label: '任务' },
+  { key: 'team', label: '团队' },
   { key: 'peers', label: '协同' },
   { key: 'archive', label: '资料' },
   { key: 'extmem', label: '记忆' },

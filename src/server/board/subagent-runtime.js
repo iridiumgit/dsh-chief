@@ -18,6 +18,13 @@ import {
 } from '../core/chief.js'
 import { resolveAlignedModelEffort } from '../core/chief-state.js'
 import { computeBubbleState } from '../core/chief-network.js'
+import { getTeamMembers, TEAM_MEMBER_EFFORTS } from '../core/state-schema.js'
+import {
+  resolveTeamRoster,
+  selectDispatchMember,
+  synthesizeOtherRole,
+  TEAM_OTHER_ROLE,
+} from './team-formation.js'
 import {
   API,
   newId,
@@ -32,6 +39,42 @@ import {
   safe,
 } from './board-schema.js'
 
+/**
+ * Fold the proven route facts out of one prepared (cold/inactive) Session.
+ *
+ * Only facts the host actually recorded count as "actual":
+ *  - preset: the folded current selection (`agentPresets.presetForSession`),
+ *    which includes selections no longer in the roster; the immutable
+ *    `header.agentPreset` is creation-time evidence used only when the service
+ *    reports none.
+ *  - model: the provider/model carried on the last `assistant/message` source —
+ *    the model that really produced output. Request headers, allowed-model
+ *    lists and defaults are configuration, not proof, so they never fill it.
+ * Pure and defensive: unknown shapes yield empty fields (stay 待核对).
+ */
+export function pickDurableRouteFact(session, presetSvc) {
+  const out = { model: '', preset: '' }
+  if (!session) return out
+  let preset = ''
+  if (presetSvc && typeof presetSvc.presetForSession === 'function') {
+    try { preset = String(presetSvc.presetForSession(session) || '') } catch {}
+  }
+  if (!preset && session.header) preset = String(session.header.agentPreset || '')
+  out.preset = preset
+  let provider = ''
+  let model = ''
+  let events = []
+  try { events = typeof session.snapshotEvents === 'function' ? (session.snapshotEvents() || []) : [] } catch { events = [] }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]
+    if (!ev || ev.type !== 'assistant/message') continue
+    const src = ev.data && ev.data.message && ev.data.message.source
+    if (src && src.provider && src.model) { provider = String(src.provider); model = String(src.model); break }
+  }
+  out.model = provider && model ? provider + '/' + model : (model || provider)
+  return out
+}
+
 export function createSubagentRuntime(deps) {
 
   const boardFile = (...args) => deps.boardFile(...args)
@@ -44,6 +87,7 @@ export function createSubagentRuntime(deps) {
   const saveBoard = (...args) => deps.saveBoard(...args)
   const withBoardLock = (...args) => deps.withBoardLock(...args)
   const writePending = (...args) => deps.writePending(...args)
+  const memberDispatches = new Map()
 
   /**
    * Resolve the root Session id for a member of a subagent collaboration tree.
@@ -121,8 +165,10 @@ export function createSubagentRuntime(deps) {
     }
   }
 
+  const pendingSubagentTrees = new Map()
+
   /** Refresh and cache the subagent tree for a root session. */
-  async function refreshSubagentTree(runtime, sessionId, board) {
+  async function refreshSubagentTree(runtime, sessionId, board, { shareRead = false } = {}) {
     const rt = runtime || deps.hostState.activeRuntime
     const rootId = resolveRootSessionId(sessionId)
     if (!rt || !rootId) return getSubagentRoster(rt, rootId, board)
@@ -130,7 +176,16 @@ export function createSubagentRuntime(deps) {
       const subagents = rt.get('subagents')
       const agents = rt.get('agents')
       if (subagents && typeof subagents.listDescendants === 'function') {
-        const entries = await subagents.listDescendants(rootId)
+        // Board and team polls may overlap on the same cold session tree.
+        let pending = shareRead ? pendingSubagentTrees.get(rootId) : null
+        if (!pending) {
+          pending = subagents.listDescendants(rootId)
+          if (shareRead) {
+            pending = Promise.resolve(pending).finally(() => pendingSubagentTrees.delete(rootId))
+            pendingSubagentTrees.set(rootId, pending)
+          }
+        }
+        const entries = await pending
         if (Array.isArray(entries)) {
           const rows = [
             {
@@ -652,6 +707,38 @@ export function createSubagentRuntime(deps) {
       }
     }
     return ''
+  }
+
+  function resolveTeamMemberScope(runtime, sessionId) {
+    const rootId = resolveRootSessionId(sessionId)
+    if (!rootId) return ''
+    const rows = listWorkspaceRows(runtime)
+    let workspace = rows.find(row => row?.sessionIds?.includes(rootId))
+    if (!workspace) {
+      // getSessionCwd can fall back to an unrelated recent workspace.
+      const rt = runtime || deps.hostState.activeRuntime
+      const cwd = safe(() => sessionOf(rt, rootId)?.header?.cwd, '')
+      if (!cwd || isInternalProfileCwd(cwd)) return ''
+      const normalizePath = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
+      const currentPath = normalizePath(cwd)
+      workspace = rows.find(row => typeof row?.path === 'string' && row.path && normalizePath(row.path) === currentPath)
+    }
+    return String(workspace?.workspaceId || workspace?.id || '').trim()
+  }
+
+  function validateTeamMemberLaunch(subagents, member) {
+    if (member.provider !== 'spawn' && member.provider !== 'fork') return '找不到子代理启动方式 ' + member.provider
+    const provider = subagents?.getProvider?.(member.provider)
+    if (subagents?.getProvider && !provider) return '找不到子代理启动方式 ' + member.provider
+    if (member.preset && (member.provider === 'fork' || provider?.inheritsParentContext || provider?.capabilities?.agentPreset === false)) {
+      return '此启动方式不支持指定 Agent 预设。'
+    }
+    if (member.effort && provider?.capabilities?.agentOptions === false) return '此启动方式不支持指定推理强度。'
+    return ''
+  }
+
+  function getWorkspaceTeamMembers(runtime, sessionId) {
+    return getTeamMembers(loadChiefState(), resolveTeamMemberScope(runtime, sessionId))
   }
 
   function getSessionCwd(runtime, sessionId) {
@@ -1447,11 +1534,307 @@ export function createSubagentRuntime(deps) {
       const rootAgent = agents.get(rootId)
       if (rootAgent) return rootAgent
     }
-    if (typeof agents.list === 'function') {
-      const all = agents.list()
-      if (Array.isArray(all) && all.length) return all[0]
-    }
     return null
+  }
+
+  /** Read the actual provider/model/preset a live child agent runs with (post host pin). */
+  function readAgentRoute(agents, id) {
+    const out = { model: '', preset: '' }
+    try {
+      const ag = agents && typeof agents.get === 'function' && id ? agents.get(id) : null
+      if (!ag) return out
+      let provider = ''
+      let model = ''
+      if (ag.model && typeof ag.model.current === 'function') {
+        const cur = ag.model.current() || {}
+        provider = cur.provider || ''
+        model = cur.model || ''
+      }
+      if ((!provider && !model) && ag.options && typeof ag.options === 'object') {
+        provider = ag.options.provider || ''
+        model = ag.options.model || ''
+      }
+      out.model = provider && model ? provider + '/' + model : (model || provider)
+      try {
+        if (ag.session && typeof ag.session.header === 'object' && ag.session.header) {
+          out.preset = String(ag.session.header.agentPreset || ag.session.header.preset || '')
+        }
+        if (!out.preset && ag.session && typeof ag.session.requestHeader === 'function') {
+          const h = ag.session.requestHeader()
+          if (h && h.config && h.config.agentPreset) out.preset = String(h.config.agentPreset)
+        }
+      } catch {}
+    } catch {}
+    return out
+  }
+
+  /**
+   * Durable route facts for a cold/inactive session whose live Agent handle is
+   * gone. Reads the host's live-preferred sessionQuery so the immutable header
+   * and full event log are available without resuming the Agent.
+   */
+  async function readRouteDurable(rt, id) {
+    const sid = String(id || '').trim()
+    if (!rt || !sid || typeof rt.get !== 'function') return { model: '', preset: '' }
+    const sq = rt.get('sessionQuery')
+    if (!sq || typeof sq.inspectSession !== 'function') return { model: '', preset: '' }
+    const presetSvc = rt.get('agentPresets')
+    try {
+      const got = await sq.inspectSession(sid, (session) => pickDurableRouteFact(session, presetSvc))
+      if (got && typeof got === 'object') return { model: got.model || '', preset: got.preset || '' }
+    } catch {}
+    return { model: '', preset: '' }
+  }
+
+  const durableRoutes = new Map()
+  const pendingRoutes = new Map()
+  let activeRouteReads = 0
+
+  function fillDurableRoutes() {
+    for (const [id, pending] of pendingRoutes) {
+      if (activeRouteReads >= 3) break
+      if (pending.started) continue
+      pending.started = true
+      activeRouteReads++
+      void readRouteDurable(pending.runtime, id).catch(() => ({ model: '', preset: '' })).then(route => {
+        durableRoutes.delete(id)
+        durableRoutes.set(id, { route, expiresAt: Date.now() + 60_000 })
+        if (durableRoutes.size > 512) durableRoutes.delete(durableRoutes.keys().next().value)
+      }).finally(() => {
+        pendingRoutes.delete(id)
+        activeRouteReads--
+        fillDurableRoutes()
+      })
+    }
+  }
+
+  /** Base role name for an instance name: template name itself, or strip a `-N` parallel suffix. */
+  function roleBaseName(name, baseNames) {
+    const nm = String(name || '').trim()
+    if (!nm) return ''
+    if (baseNames.has(nm)) return nm
+    const m = /^(.+)-(\d+)$/.exec(nm)
+    if (m && baseNames.has(m[1])) return m[1]
+    return m ? m[1] : nm
+  }
+
+  /**
+   * Role -> live subagent session bindings for one root session.
+   * Authoritative source is the native subagent tree; board tasks contribute the
+   * dispatched task id, dispatch time, and any unavailable (stale) sessions.
+   */
+  async function getTeamRoleInstances(runtime, sessionId, options = {}) {
+    const rt = runtime || deps.hostState.activeRuntime
+    const rootId = resolveRootSessionId(sessionId) || String(sessionId || '').trim()
+    const agents = rt && typeof rt.get === 'function' ? rt.get('agents') : null
+    const { board = rootId ? loadBoard(boardFileFor(rootId)) : null, readRoutes = true,
+      deferRoutes = false, state = loadChiefState(), scope = resolveTeamMemberScope(rt, rootId) } = options
+    let roster = []
+    try { roster = await refreshSubagentTree(rt, rootId, board, { shareRead: deferRoutes || !readRoutes }) } catch {}
+    const tasks = Array.isArray(board?.tasks) ? board.tasks : []
+    const taskByName = new Map()
+    for (const task of tasks) {
+      const name = String(task.subagent || task.owner || '').trim()
+      if (name && !taskByName.has(name)) taskByName.set(name, task)
+    }
+    const baseNames = new Set()
+    for (const row of getTeamMembers(state, scope)) if (row?.name) baseNames.add(row.name)
+    for (const row of resolveTeamRoster(state, scope).roleLibrary) if (row?.name) baseNames.add(row.name)
+
+    const byRole = Object.create(null)
+    const all = []
+    const instanceNames = new Set()
+    const pushInstance = (inst) => {
+      if (!inst || !inst.name) return
+      const role = roleBaseName(inst.name, baseNames)
+      const entry = { ...inst, role }
+      ;(byRole[role] = byRole[role] || []).push(entry)
+      all.push(entry)
+      instanceNames.add(inst.name)
+    }
+    const isLeadish = (name) => !name || name === 'lead'
+
+    for (const a of roster) {
+      if (!a || !a.name || isLeadish(a.name)) continue
+      const task = taskByName.get(a.name)
+      const sessionIdFor = a.id || task?.session || ''
+      const status = a.status === 'running' ? 'running' : (a.verifiedInstance === false || a.stale ? 'stale' : 'idle')
+      let model = ''
+      let preset = ''
+      if (readRoutes && status !== 'stale' && sessionIdFor) {
+        const route = readAgentRoute(agents, sessionIdFor)
+        model = route.model || ''
+        preset = route.preset || ''
+        // Fill missing route fields only from host evidence. Team polls use
+        // cached evidence while the worker inspects cold histories.
+        if (!model || !preset) {
+          const cached = durableRoutes.get(sessionIdFor)
+          let durable = cached?.expiresAt > Date.now() ? cached.route : null
+          if (!durable && deferRoutes) {
+            if (!pendingRoutes.has(sessionIdFor)) pendingRoutes.set(sessionIdFor, { runtime: rt, started: false })
+          } else if (!durable) {
+            try { durable = await readRouteDurable(rt, sessionIdFor) } catch {}
+          }
+          model ||= durable?.model || ''
+          preset ||= durable?.preset || ''
+        }
+      }
+      pushInstance({
+        name: a.name,
+        sessionId: String(sessionIdFor),
+        status,
+        verifiedInstance: a.verifiedInstance !== false && !a.stale,
+        model,
+        preset,
+        requestedPreset: task ? (task.preset || '') : '',
+        taskId: task ? task.id : '',
+        dispatchedAt: task && task.dispatchedAt ? task.dispatchedAt : 0,
+      })
+    }
+
+    // Board tasks bound to a role whose live instance is gone -> unavailable.
+    // Only a named role with a real child sub-session counts; standalone
+    // session-* dispatch (cross-session inject) is not a root subagent instance.
+    for (const t of tasks) {
+      const nm = String(t.subagent || t.owner || '').trim()
+      if (isLeadish(nm) || nm === 'agent' || nm === 'operator' || nm === 'user') continue
+      if (nm.startsWith('session-')) continue
+      if (!t.session) continue
+      if (instanceNames.has(nm)) continue
+      pushInstance({
+        name: nm,
+        sessionId: String(t.session || ''),
+        status: 'stale',
+        verifiedInstance: false,
+        model: '',
+        preset: '',
+        requestedPreset: t.preset || '',
+        taskId: t.id,
+        dispatchedAt: t.dispatchedAt || 0,
+      })
+    }
+    if (deferRoutes && pendingRoutes.size && !activeRouteReads) setImmediate(fillDurableRoutes)
+    return { byRole, all }
+  }
+
+  /** Serializable formation view for the team page / model prompt. */
+  async function resolveTeamFormationView(runtime, sessionId) {
+    const rt = runtime || deps.hostState.activeRuntime
+    const rootId = resolveRootSessionId(sessionId) || String(sessionId || '').trim()
+    const scope = resolveTeamMemberScope(rt, rootId)
+    let instances = { byRole: {}, all: [] }
+    try { instances = await getTeamRoleInstances(rt, rootId) } catch {}
+    let roster
+    try {
+      roster = resolveTeamRoster(loadChiefState(), scope, { instancesByRole: instances.byRole })
+    } catch {
+      roster = { mode: 'dynamic', presetId: '', preset: null, fixed: false, roleLibrary: [], includedRoles: [], roles: [], other: synthesizeOtherRole() }
+    }
+    return {
+      mode: roster.mode,
+      presetId: roster.presetId,
+      preset: roster.preset,
+      fixed: roster.fixed,
+      roles: roster.roles,
+      roleLibrary: roster.roleLibrary,
+      includedRoles: roster.includedRoles,
+      instances,
+    }
+  }
+
+  /**
+   * Deliver a task to one formation role, reusing an idle instance or the task's
+   * original session, and spawning a parallel sibling only when the role's base
+   * instance is mid-flight on a different task. Serialized per (parent, role) so
+   * two concurrent dispatches can never reuse one idle session.
+   */
+  async function dispatchToTeamMember({ subagents, agents, parent, member, task, brief, effort, signal }) {
+    const baseName = member.name
+    const key = JSON.stringify([String(parent.id), baseName])
+    const previous = memberDispatches.get(key)
+    const dispatch = (async () => {
+      if (previous) await previous.catch(() => {})
+      signal.throwIfAborted()
+      const content = [{ type: 'text', text: brief }]
+      const requestedRoute = member.modelProvider && member.model ? member.modelProvider + '/' + member.model : ''
+      const optionParts = {
+        ...(member.modelProvider && member.model ? { provider: member.modelProvider, model: member.model } : {}),
+        ...(effort ? { reasoningEffort: effort } : {}),
+      }
+      const agentOptions = Object.keys(optionParts).length ? optionParts : undefined
+      const title = String((task && task.title) || member.role || baseName).slice(0, 48)
+
+      const resolveInstance = async (name) => {
+        try {
+          const id = await subagents.resolveName(parent, name, signal)
+          if (!id || id === name || id === parent.id) return null
+          const ag = agents && typeof agents.get === 'function' ? agents.get(id) : null
+          return { id: String(id), running: Boolean(ag && ag.status === 'running') }
+        } catch (error) {
+          if (error?.code === 'AGENT_NAME_NOT_FOUND') return null
+          throw error
+        }
+      }
+      const deliver = async (childSessionId, dispatchMode) => {
+        const actual = readAgentRoute(agents, childSessionId)
+        return { childSessionId, dispatchMode, requestedRoute, actualRoute: actual.model, actualPreset: actual.preset }
+      }
+      const spawn = async (name) => {
+        const activation = await subagents.startActivation({
+          provider: member.provider,
+          label: title,
+          name,
+          prompt: content,
+          parent,
+          ...(member.preset ? { agentPreset: member.preset } : {}),
+          ...(agentOptions ? { agentOptions } : {}),
+          signal,
+          delivery: 'parent',
+        })
+        return String(activation.childId)
+      }
+
+      // Reuse an existing base instance when idle, or when continuing the same task.
+      const base = await resolveInstance(baseName)
+      if (base && (!base.running || (task && task.session && String(task.session) === base.id))) {
+        await subagents.sendMessage(parent, base.id, content, { signal })
+        return deliver(base.id, 'send_message')
+      }
+
+      const launchError = validateTeamMemberLaunch(subagents, member)
+      if (launchError) throw new Error(launchError)
+
+      if (!base) {
+        try {
+          return deliver(await spawn(baseName), 'spawn:' + member.provider)
+        } catch (error) {
+          if (error?.code !== 'DUPLICATE_AGENT_NAME') throw error
+        }
+      }
+
+      // Base is busy on a different task (or name collided): add a parallel sibling.
+      for (let i = 2; i <= 6; i++) {
+        const sibling = baseName + '-' + i
+        const taken = await resolveInstance(sibling)
+        if (taken && !taken.running) {
+          await subagents.sendMessage(parent, taken.id, content, { signal })
+          return deliver(taken.id, 'send_message')
+        }
+        if (taken && taken.running) continue
+        try {
+          return deliver(await spawn(sibling), 'spawn:' + member.provider)
+        } catch (error) {
+          if (error?.code !== 'DUPLICATE_AGENT_NAME') throw error
+        }
+      }
+      throw new Error('同角色并行实例已达上限，请等待现有成员空闲后重试。')
+    })()
+    memberDispatches.set(key, dispatch)
+    try {
+      return await dispatch
+    } finally {
+      if (memberDispatches.get(key) === dispatch) memberDispatches.delete(key)
+    }
   }
 
   /**
@@ -1464,7 +1847,29 @@ export function createSubagentRuntime(deps) {
     const action = str(args.action, '')
     const by = str(args.by, callerAgent ? 'agent' : 'operator')
     const session = str(args.session, callerAgent && callerAgent.id ? String(callerAgent.id) : '')
-    const rootId = resolveRootSessionId(session, callerAgent)
+    const templateName = action === 'task.dispatch' ? str(args.memberTemplate, '').trim() : ''
+    const sessionRootId = resolveRootSessionId(session) || session
+    // Resolve the workspace formation so the fixed roster boundary applies to
+    // every task.dispatch path (not only memberTemplate), and so the live caller
+    // is always the root coordinator for team dispatch.
+    let dispatchRoster = null
+    if (action === 'task.dispatch') {
+      try {
+        const scope = resolveTeamMemberScope(rt, sessionRootId)
+        const inst = await getTeamRoleInstances(rt, sessionRootId)
+        dispatchRoster = resolveTeamRoster(loadChiefState(), scope, { instancesByRole: inst.byRole })
+      } catch { dispatchRoster = null }
+    }
+    const fixedMode = Boolean(dispatchRoster && dispatchRoster.fixed)
+    const explicitRole = str(args.memberTemplate || args.agent || args.subagent || args.target, '').trim()
+    const dynamicTeamMatch = Boolean(
+      dispatchRoster && !dispatchRoster.fixed && explicitRole && dispatchRoster.byName.has(explicitRole),
+    )
+    const wantsRootCaller = Boolean(templateName) || fixedMode || dynamicTeamMatch
+    const rootId = wantsRootCaller ? sessionRootId : (resolveRootSessionId(session, callerAgent) || sessionRootId)
+    if (wantsRootCaller && callerAgent && String(callerAgent.id) !== rootId) {
+      return { ok: false, error: '请通过当前根会话使用团队派工。' }
+    }
     const file = boardFileFor(rootId || session)
     const subagents = rt ? rt.get('subagents') : null
     const agents = rt ? rt.get('agents') : null
@@ -1474,7 +1879,7 @@ export function createSubagentRuntime(deps) {
       return { ok: false, error: 'no active session bound for subagent operation' }
     }
 
-    const liveCaller = findLiveCallerAgent(rt, rootId || session, callerAgent)
+    const liveCaller = findLiveCallerAgent(rt, rootId || session, wantsRootCaller ? null : callerAgent)
 
     if (action === 'task.dispatch') {
       const taskId = str(args.taskId !== undefined ? args.taskId : args.id, '').trim()
@@ -1492,7 +1897,21 @@ export function createSubagentRuntime(deps) {
         return { ok: false, error: '任务 #' + taskId + ' 仍有未完成的前置依赖: ' + unresolved.join(', ') + '（完成后将自动解锁，或传 force: true 强制派发）' }
       }
 
-      const requestedTarget = str(args.agent || args.subagent || args.target || targetTask.subagent || targetTask.owner, '').trim()
+      const taskBoundTarget = str(targetTask.subagent || targetTask.owner, '').trim()
+      const decision = selectDispatchMember(dispatchRoster || { fixed: false, byName: new Map(), other: null }, {
+        requested: explicitRole || taskBoundTarget,
+        taskSubagent: taskBoundTarget,
+        allowSynthesize: Boolean(templateName),
+      })
+      const template = decision.member
+      const forcedOther = Boolean(template && fixedMode && decision.bypassed)
+      if (!template && templateName && !dispatchRoster) {
+        return { ok: false, error: '当前工作区未启用团队编制或成员模板 ' + templateName }
+      }
+      if (template && (!subagents || !liveCaller || String(liveCaller.id) !== rootId)) {
+        return { ok: false, error: '当前主会话尚未就绪，请打开主会话后重试。' }
+      }
+      const requestedTarget = str(template?.name || args.agent || args.subagent || args.target || targetTask.subagent || targetTask.owner, '').trim()
       const explicitPlanStepId = typeof args.planStepId === 'string' ? args.planStepId.trim().slice(0, 120) : ''
       const explicitTargetStepId = typeof args.targetPlanStepId === 'string' ? args.targetPlanStepId.trim().slice(0, 120) : ''
       const effectivePlanStepId = explicitPlanStepId || targetTask.planStepId || resolveActivePlanStepId(boardSnapshot)
@@ -1502,13 +1921,37 @@ export function createSubagentRuntime(deps) {
         planStepId: effectivePlanStepId,
         targetPlanStepId: effectiveTargetStepId,
       }
-      const brief = buildTaskDispatchBrief(boardSnapshot, briefTask, args.prompt || args.message || args.text)
+      const extraPrompt = args.prompt || args.message || args.text
+      const brief = buildTaskDispatchBrief(boardSnapshot, briefTask, extraPrompt)
+      const templateBrief = template
+        ? [template.role && '成员角色：' + template.role, template.prompt, brief].filter(Boolean).join('\n\n')
+        : ''
       let dispatchedName = requestedTarget
       let childSessionId = ''
       let dispatchMode = 'assigned'
+      let dispatchRoute = ''
+      let dispatchPreset = ''
 
-      // Case 1: Dispatch to an existing standalone session (session-...)
-      if (requestedTarget.startsWith('session-') && agents && typeof agents.get === 'function') {
+      if (template) {
+        if (typeof subagents.resolveName !== 'function' || typeof subagents.startActivation !== 'function') {
+          return { ok: false, error: '当前 DSH 宿主不支持命名子代理派工。' }
+        }
+        const locks = resolveWorkspaceConfig(loadChiefState(), rootId)?.lockedModelEfforts || {}
+        const effort = callerAgent && locks[template.name] ? '' : template.effort
+        try {
+          const delivered = await dispatchToTeamMember({
+            subagents, agents, parent: liveCaller, member: template, task: targetTask, brief: templateBrief, effort, signal: sig,
+          })
+          childSessionId = delivered.childSessionId
+          dispatchMode = delivered.dispatchMode
+          dispatchRoute = delivered.actualRoute || delivered.requestedRoute || ''
+          dispatchPreset = delivered.actualPreset || ''
+          deps.hostState.subagentRootMap.set(childSessionId, rootId)
+        } catch (error) {
+          return { ok: false, error: '向成员派工失败: ' + String(error?.message || error) }
+        }
+      } else if (requestedTarget.startsWith('session-') && agents && typeof agents.get === 'function') {
+        // An explicitly selected standalone session retains its existing cross-session dispatch path.
         const targetSessionAgent = agents.get(requestedTarget)
         if (targetSessionAgent) {
           const delivered = await injectInto(targetSessionAgent, brief)
@@ -1528,7 +1971,7 @@ export function createSubagentRuntime(deps) {
         const preset = str(args.preset, targetTask.preset && targetTask.preset !== 'fork' && targetTask.preset !== 'spawn' ? targetTask.preset : '')
         const candidateName = sanitizeSubagentName(requestedTarget, targetTask.id)
         const reqEffortRaw = str(args.reasoningEffort || args.effort, '').trim().toLowerCase()
-        let allowedEffort = ['off', 'low', 'medium', 'high', 'xhigh'].includes(reqEffortRaw) ? reqEffortRaw : ''
+        let allowedEffort = TEAM_MEMBER_EFFORTS.includes(reqEffortRaw) ? reqEffortRaw : ''
         if (allowedEffort) {
           try {
             const effCfg = resolveWorkspaceConfig(loadChiefState(), rootId)
@@ -1543,10 +1986,16 @@ export function createSubagentRuntime(deps) {
         let existingTargetId = ''
         if (requestedTarget && requestedTarget !== 'agent' && requestedTarget !== 'operator' && requestedTarget !== 'lead') {
           try {
-            existingTargetId = await subagents.resolveName(liveCaller, requestedTarget, sig)
-          } catch {
+            const resolved = await subagents.resolveName(liveCaller, requestedTarget, sig)
+            // Preserve explicit native Session IDs while treating a name echoed by resolveName as a miss.
+            if (resolved !== requestedTarget || /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestedTarget)) {
+              existingTargetId = resolved
+            }
+          } catch {}
+          if (!existingTargetId && requestedTarget !== candidateName) {
             try {
-              existingTargetId = await subagents.resolveName(liveCaller, candidateName, sig)
+              const resolved = await subagents.resolveName(liveCaller, candidateName, sig)
+              if (resolved !== candidateName) existingTargetId = resolved
             } catch {}
           }
         }
@@ -1618,7 +2067,8 @@ export function createSubagentRuntime(deps) {
         task.owner = dispatchedName
         task.subagent = dispatchedName
         if (childSessionId) task.session = childSessionId
-        if (args.preset) task.preset = str(args.preset, '').slice(0, 80)
+        if (template && dispatchMode !== 'send_message') task.preset = dispatchPreset || template.preset || template.provider
+        else if (!template && args.preset) task.preset = str(args.preset, '').slice(0, 80)
         if (explicitPlanStepId) task.planStepId = explicitPlanStepId
         else if (!task.planStepId) {
           const autoStep = resolveActivePlanStepId(board)
@@ -1635,14 +2085,25 @@ export function createSubagentRuntime(deps) {
           by,
           session: rootId || session,
         }
-        pushLog(board, '🚀 派发任务 #' + task.id + '「' + task.title.slice(0, 36) + '」→ 子代理 ' + dispatchedName + ' (' + dispatchMode + ')', by, rootId || session)
+        pushLog(board, '🚀 派发任务 #' + task.id + '「' + task.title.slice(0, 36) + '」→ 子代理 ' + dispatchedName + ' (' + dispatchMode + ')'
+          + (childSessionId ? ' · 会话 ' + childSessionId : '')
+          + (forcedOther ? ' [固定编制失配→other]' : '')
+          + (dispatchRoute ? ' · 实际模型 ' + dispatchRoute : ''), by, rootId || session)
         return { ok: true, task, board: saveBoard(board, file) }
       })
       if (!updated.ok) return updated
       const roster = await refreshSubagentTree(rt, rootId || session, updated.board)
       return {
         ok: true,
-        dispatched: { taskId, agent: dispatchedName, childSessionId, mode: dispatchMode },
+        dispatched: {
+          taskId, agent: dispatchedName, childSessionId, mode: dispatchMode,
+          role: template ? template.name : '',
+          formationMode: dispatchRoster ? dispatchRoster.mode : '',
+          forcedOther,
+          requestedModel: template && template.modelProvider && template.model ? template.modelProvider + '/' + template.model : '',
+          actualModel: dispatchRoute,
+          actualPreset: dispatchPreset,
+        },
         task: updated.task,
         board: updated.board,
         subagents: roster,
@@ -1870,6 +2331,12 @@ export function createSubagentRuntime(deps) {
     isInternalProfileCwd,
     listWorkspaceRows,
     resolveWorkspaceIdForSession,
+    resolveTeamMemberScope,
+    getWorkspaceTeamMembers,
+    validateTeamMemberLaunch,
+    getTeamRoleInstances,
+    resolveTeamFormationView,
+    dispatchToTeamMember,
     getSessionCwd,
     getSessionContextBreakdown,
     linkedPeersForSession,

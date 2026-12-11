@@ -45,6 +45,46 @@ import {
   mergeGuardWallsApi,
   openTaskEditor,
 } from './api/board.js'
+
+export const TEAM_PRESET_SETTINGS_TAB = 'team-presets'
+
+export async function refreshTeam(sessionId) {
+  const generation = runtimeRefs.boundSessionGeneration
+  try {
+    const result = await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }))
+    if (!result || result.teamView) return
+  } catch {}
+  if (sessionId === store.sessionId && generation === runtimeRefs.boundSessionGeneration) {
+    patch({ teamSnapshotError: true })
+  }
+}
+
+export async function loadTeamRecords(sessionId, roleId, instanceId) {
+  const params = new URLSearchParams({ view: 'team-records' })
+  if (sessionId) params.set('session', sessionId)
+  if (roleId) params.set('roleId', roleId)
+  if (instanceId) params.set('instanceId', instanceId)
+  const result = await call('snapshot?' + params.toString())
+  if (!result || !result.teamRecords) throw new Error('团队记录暂不可用。')
+  return result.teamRecords
+}
+
+export async function updateTeamFormation(sessionId, formation) {
+  const result = await call('action', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'team.formation.set', ...formation, session: sessionId, by: 'user' }),
+  }, { sessionBound: true })
+  if (result && sessionId === store.sessionId) {
+    await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }).toString())
+  }
+  return result
+}
+
+export function openTeamPresetSettings() {
+  patch({ tab: 'chief', settingsOpen: true, themeOpen: false, settingsSubTab: TEAM_PRESET_SETTINGS_TAB })
+  return true
+}
 import {
   loadArchives,
   loadArchiveDetail,
@@ -251,9 +291,12 @@ function clearBoundSessionToBlank() {
   }
   if (stillActive || sessionIdFromUrl()) return
   if (!store.sessionId) return
+  runtimeRefs.boundSessionGeneration++
   store.sessionId = ''
   patch({
     sessionId: '',
+    teamSnapshot: null,
+    teamSnapshotError: false,
     open: false,
     board: null,
     secView: null,
@@ -371,9 +414,12 @@ export function adoptSession(source, sessionId, inputActions) {
   if (next === store.sessionId) return
 
   const switchedConversation = Boolean(store.sessionId && next && store.sessionId !== next)
+  runtimeRefs.boundSessionGeneration++
   store.sessionId = next
   patch({
     sessionId: next,
+    teamSnapshot: null,
+    teamSnapshotError: false,
     open: false,
     ...(switchedConversation
       ? {

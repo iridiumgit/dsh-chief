@@ -22,7 +22,9 @@ import {
   fetchRemotePagerStatusApi,
   testRemotePagerApi,
   sendRemotePagerDigestApi,
+  TEAM_PRESET_SETTINGS_TAB,
 } from '../api.js'
+import { TeamPresetsSettings } from './team-presets.js'
 import {
   fireChiefAlertNotification,
   getNotificationPermissionState,
@@ -51,7 +53,7 @@ export function HandoffTab({ view, themeId = '' }) {
   const mr = ledger.managedRun || {}
 
   const rawSettingsTab = (view && view.settingsSubTab) || 'basics'
-  const settingsTab = ['basics', 'voice', 'notify', 'safety', 'data'].includes(rawSettingsTab) ? rawSettingsTab : 'basics'
+  const settingsTab = ['basics', 'voice', 'notify', 'safety', 'data', TEAM_PRESET_SETTINGS_TAB].includes(rawSettingsTab) ? rawSettingsTab : 'basics'
   const setSettingsTab = next => patch({ settingsSubTab: next })
 
   const [appearanceOpen, setAppearanceOpen] = React.useState(true)
@@ -161,6 +163,7 @@ export function HandoffTab({ view, themeId = '' }) {
 
   const settingsTabs = [
     { key: 'basics', label: bi('常规', 'Basics'), tip: bi('称呼、外观主题与面板布局', 'Name, theme & placement') },
+    { key: TEAM_PRESET_SETTINGS_TAB, label: bi('团队预设', 'Team presets'), tip: bi('预设列表、编制与角色/成员模型配置', 'Preset list, roster & member model config') },
     { key: 'voice', label: bi('语音', 'Voice'), tip: bi('语音播报与连聊唤醒设置', 'TTS playback & VAD') },
     { key: 'notify', label: bi('通知', 'Alerts'), tip: bi('桌面提醒与手机远程传呼', 'Alerts & remote pager') },
     { key: 'safety', label: bi('安全', 'Safety'), tip: bi('拦截总开关、预算与防线阈值', 'Guards, budget & thresholds') },
@@ -1876,6 +1879,11 @@ export function HandoffTab({ view, themeId = '' }) {
     // ---------------- TAB 5: DATA & PORTABILITY ----------------
     settingsTab === 'data'
       ? h(PortabilityPanel, { view, themeId: resolvedTheme })
+      : null,
+
+    // ---------------- TAB 6: TEAM PRESETS ----------------
+    settingsTab === TEAM_PRESET_SETTINGS_TAB
+      ? h(TeamPresetsSettings, { view })
       : null,
   )
 }

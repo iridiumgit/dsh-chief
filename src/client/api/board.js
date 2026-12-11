@@ -18,31 +18,41 @@ import { apiBridge, call, withChiefWorkFx } from './transport.js'
 export async function refresh() {
   const fromUrl = sessionIdFromUrl()
   if (!store.sessionId && fromUrl) {
+    runtimeRefs.boundSessionGeneration++
     patch({ sessionId: fromUrl })
   }
+  const session = store.sessionId
+  const sessionGeneration = runtimeRefs.boundSessionGeneration
+  const query = new URLSearchParams()
+  if (session) query.set('session', session)
   try {
-    await call('snapshot' + (store.sessionId ? '?session=' + encodeURIComponent(store.sessionId) : ''))
+    const snapshot = await call('snapshot' + (query.size ? '?' + query : ''))
+    if (!snapshot || session !== store.sessionId) return
     const panelActive = Boolean(store.dock || store.panel === SIDE_ID || store.open)
     if (panelActive && (!store.secView || store.tab === 'chief' || store.tab === 'peers' || (store.chiefMeta && store.chiefMeta.pendingSuggestions > 0))) {
       if (apiBridge.loadChiefView) void apiBridge.loadChiefView(false)
     }
     if (store.error) patch({ error: '' })
   } catch (error) {
+    if (sessionGeneration !== runtimeRefs.boundSessionGeneration || session !== store.sessionId) return
     patch({ error: String((error && error.message) || error) })
   }
 }
 
-export async function act(action) {
-  patch({ busy: true, error: '' })
+export async function act(action, { sessionBound = false } = {}) {
+  const effSession = (action && action.session !== undefined)
+    ? action.session
+    : (store.sessionId || sessionIdFromUrl())
+  if (sessionBound && effSession !== store.sessionId) return null
+  if (!sessionBound) patch({ busy: true, error: '' })
   try {
-    const effSession = (action && action.session !== undefined)
-      ? action.session
-      : (store.sessionId || sessionIdFromUrl())
     const result = await call('action', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ ...action, session: effSession, by: (action && action.by) || 'user' }),
-    })
+    }, { sessionBound })
+    if (sessionBound && effSession !== store.sessionId) return null
+    if (sessionBound) return result
     let notice = truncationNotice(result)
     if (!notice && result && result.dispatched) {
       notice = '已派发 @' + result.dispatched.agent
@@ -54,6 +64,7 @@ export async function act(action) {
     if (notice) patch({ notice })
     return result
   } catch (error) {
+    if (sessionBound) throw error
     const msg = String((error && error.message) || error)
     if (/unknown action:/i.test(msg)) {
       patch({
@@ -66,7 +77,7 @@ export async function act(action) {
     }
     return null
   } finally {
-    patch({ busy: false })
+    if (!sessionBound) patch({ busy: false })
   }
 }
 

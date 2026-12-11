@@ -228,7 +228,14 @@ try {
   storeMod.patch({ searchOpen: false, askText: '' })
 
   const panelSrc = fs.readFileSync(path.join(PKG, 'src/client/components/Panel.js'), 'utf8')
-  assert.ok(panelSrc.includes("low === 'k'") && panelSrc.includes("e.code === 'Slash'") && panelSrc.includes('/^[1-5]$/'), 'Q3 Panel.js wires Alt+K, Alt+/ and Alt+1..5 shortcuts')
+  assert.ok(panelSrc.includes("low === 'k'") && panelSrc.includes("e.code === 'Slash'") && panelSrc.includes('/^[1-6]$/'), 'Q3 Panel.js wires Alt+K, Alt+/ and Alt+1..6 shortcuts')
+  const navCommands = ['chief', 'tasks', 'team'].map(key =>
+    findNode(cmdListNode, n => n.props?.['data-cmd-id'] === 'nav-' + key),
+  )
+  navCommands.forEach((command, index) => {
+    assert.ok(command && nodeText(command).includes('Alt+' + (index + 1)), 'Q3 Palette shortcut aligns with tab order')
+  })
+  assert.match(panelSrc, /tabByDigit = \['chief', 'tasks', 'team',/, 'Q3 Keyboard navigation starts with Home, Tasks, Team')
   assert.ok(panelSrc.includes('clearQuotedTask()'), 'Q3 Panel.js wires Escape to clear quoted task when focused')
 
   const emptyChiefTree = chiefTabMod.ChiefTab({
@@ -322,6 +329,13 @@ try {
       composerExpanded: false,
       setComposerExpanded: () => {},
     })
+    const visibleTabs = new Set()
+    findNode(wb, node => {
+      const tab = node.props?.['data-tab']
+      if (tab && tab !== 'boundaries') visibleTabs.add(tab)
+      return false
+    })
+    assert.deepEqual([...visibleTabs].slice(0, 3), ['chief', 'tasks', 'team'], `Q4 ${tid} renders Team after Tasks`)
     assert.ok(findNode(wb, n => n.props && n.props['data-cui-quote-pill'] === '1'), `Q4 ${tid} auto-expands composer with .cui-quote-pill`)
     assert.ok(findNode(wb, n => n.props && n.props['data-cui-blocker-bar'] === 'full'), `Q4 ${tid} renders unified .cui-blocker-bar`)
   }

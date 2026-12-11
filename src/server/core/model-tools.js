@@ -193,6 +193,10 @@ export function createModelTools(deps) {
         type: 'string',
         description: 'Alias for agent/owner on task operations.',
       },
+      memberTemplate: {
+        type: 'string',
+        description: 'task.dispatch: exact member template name from team.list in the current DSH workspace.',
+      },
       provider: {
         type: 'string',
         enum: ['spawn', 'fork'],
@@ -437,6 +441,22 @@ export function createModelTools(deps) {
           if (subagents.length) {
             lines.push('子代理团队 (' + subagents.length + '): ' + subagents.map(a => a.name + '[' + a.status + ']').join(' · '))
           }
+          const formation = view.teamFormation
+          const roleLine = view => (view.name + (view.role ? '（' + view.role + '）' : '') + (view.other ? '[兜底]' : ''))
+          if (formation && formation.mode === 'fixed') {
+            lines.push('固定编制' + (formation.preset && formation.preset.name ? ' · 预设「' + formation.preset.name + '」' : '') + '：只认下列角色或 other，失配一律归 other，不得改用其他名字。')
+            lines.push('  可选角色：' + (formation.roles || []).map(roleLine).join(' · '))
+            lines.push('  派工时在 task.dispatch 传 memberTemplate=<角色名>。')
+          } else if (formation && (formation.roleLibrary || []).length) {
+            lines.push('动态编制 · 角色库（按任务标题与说明择优匹配，命中后传 memberTemplate=<角色名>）：')
+            lines.push('  ' + (formation.roleLibrary || []).map(roleLine).join(' · '))
+            const included = formation.includedRoles || []
+            if (included.length) lines.push('  已纳入本项目：' + included.map(v => v.name).join(' · '))
+            lines.push('  角色库无合适角色时，直接传 memberTemplate=<期望角色名>，会按模板即时创建。')
+          } else if (view.members?.length) {
+            lines.push('工作区成员模板：' + view.members.map(m => m.name + (m.role ? '（' + m.role + '）' : '')).join(' · '))
+            lines.push('可在 task.dispatch 中用 memberTemplate 指定模板名。')
+          }
           const teamTasks = Array.isArray(view.teamTasks) ? view.teamTasks : []
           if (teamTasks.length) {
             lines.push('团队共享任务 ' + teamTasks.length + ' 项：')
@@ -486,8 +506,10 @@ export function createModelTools(deps) {
         const rawSession = typeof passed.session === 'string' && passed.session
           ? passed.session
           : (callerAgent && callerAgent.id ? String(callerAgent.id) : '')
-        const session = resolveRootSessionId(rawSession, callerAgent) || rawSession
-        const identity = resolveAgentIdentity(runtime, rawSession, callerAgent)
+        const templateDispatch = passed.action === 'task.dispatch' && typeof passed.memberTemplate === 'string' && passed.memberTemplate.trim()
+        const callerHint = (templateDispatch || passed.action === 'team.list') && String(callerAgent?.id || '') !== rawSession ? null : callerAgent
+        const session = resolveRootSessionId(rawSession, callerHint) || rawSession
+        const identity = resolveAgentIdentity(runtime, rawSession, callerHint)
         const byDefault = passed.by || (identity && identity.isChild ? identity.self : 'agent')
 
         if (passed.action === 'team.list') {
@@ -498,6 +520,9 @@ export function createModelTools(deps) {
             const rawTeamTasks = (svc && typeof svc.listTasks === 'function' && callerAgent) ? (svc.listTasks(callerAgent) || []) : []
             const secDeps = makeChiefDeps(runtime)
             const dir = await listPeerDirectory(secDeps, session || rawSession).catch(() => null)
+            const formationView = deps.resolveTeamFormationView
+              ? await deps.resolveTeamFormationView(runtime, session).catch(() => null)
+              : null
             return {
               ok: true,
               subagents: roster,
@@ -507,6 +532,8 @@ export function createModelTools(deps) {
                 ready: t.ready, revision: t.revision,
               })),
               bubble: summarizeBubbleSnapshot(secDeps, session || rawSession, dir),
+              members: deps.getWorkspaceTeamMembers?.(runtime, session) || [],
+              teamFormation: formationView,
               ...summary(board, roster),
             }
           } catch (err) {

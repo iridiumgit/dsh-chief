@@ -47,6 +47,7 @@ import { stopChiefSpeech } from '../tts.js'
 import { Icon, ChiefErrorBoundary, SearchDrawer } from '../components/common.js'
 import { ModelPickerPopover, SuggestionBanner, ThemeDiyWorkshop } from '../components/modals.js'
 import { TasksTab } from '../tabs/tasks.js'
+import { TeamTab } from '../tabs/team.js'
 import { HandoffTab } from '../tabs/plan.js'
 import { BoundariesTab } from '../tabs/boundaries.js'
 import { ChiefTab, ChiefComposerBar } from '../tabs/chief.js'
@@ -137,6 +138,20 @@ const CUI_PRIMARY_NAV = [
     tipMetaEn: 'Live Flow',
     tipZh: '追踪主对话与子代理拆解的待办步骤、执行断点与卡点。',
     tipEn: 'Track steps, cursor progress & blockers across main chat and subagents.',
+  },
+  {
+    key: 'team',
+    icon: 'team',
+    zh: '团队',
+    en: 'Team',
+    subZh: '编制与成员',
+    subEn: 'Formation & Members',
+    tipTitleZh: '团队工作台',
+    tipTitleEn: 'Team Workspace',
+    tipMetaZh: '成员与通讯',
+    tipMetaEn: 'Members & Activity',
+    tipZh: '应用团队编制，查看成员会话与工作记录。',
+    tipEn: 'Apply a formation and inspect member sessions and records.',
   },
   {
     key: 'peers',
@@ -641,11 +656,13 @@ export function CuiWorkbench({
             })
           : curTabKey === 'chief'
             ? h(ChiefTab, { board, view, themeId: v3Theme })
-            : curTabKey === 'peers'
-              ? h(PeersTab, { view, themeId: v3Theme })
-              : curTabKey === 'boundaries'
-                ? h(BoundariesTab, { store: view, themeId: v3Theme })
-                : h(TasksTab, { board, view, themeId: v3Theme })
+            : curTabKey === 'team'
+              ? h(TeamTab, { key: view.sessionId || '', view })
+              : curTabKey === 'peers'
+                ? h(PeersTab, { view, themeId: v3Theme })
+                : curTabKey === 'boundaries'
+                  ? h(BoundariesTab, { store: view, themeId: v3Theme })
+                  : h(TasksTab, { board, view, themeId: v3Theme })
 
   const activeRailSub = !view.settingsOpen && !view.themeOpen && curTabKey === 'peers'
     ? `peers:${view.peersSubTab || 'all'}`

@@ -106,6 +106,7 @@ export function tabLabel(key) {
   switch (key) {
     case 'chief': return bi('主页', 'Home')
     case 'tasks': return bi('任务', 'Tasks')
+    case 'team': return bi('团队', 'Team')
     case 'peers': return bi('协同', 'Peers')
     case 'archive': return bi('资料', 'Docs')
     case 'extmem': return bi('记忆', 'Memory')
