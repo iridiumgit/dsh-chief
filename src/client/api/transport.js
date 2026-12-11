@@ -240,9 +240,18 @@ export function applySecView(viewData) {
 }
 
 
-export async function call(path, init) {
-  const cleanPath = String(path || '').split('?')[0]
+let snapshotRequestId = 0
+let appliedSnapshotId = 0
+let appliedTeamSnapshotId = 0
+
+export async function call(path, init, { sessionBound = false } = {}) {
+  const [cleanPath, query] = String(path || '').split('?')
+  const teamAction = sessionBound && cleanPath === 'action'
+  const snapshotView = cleanPath === 'snapshot' ? new URLSearchParams(query).get('view') : null
+  const teamSnapshotRequest = snapshotView === 'team'
   const reqSessionId = extractRequestSessionId(path, init)
+  const requestId = cleanPath === 'snapshot' && (!snapshotView || teamSnapshotRequest) ? ++snapshotRequestId : 0
+  const sessionGeneration = runtimeRefs.boundSessionGeneration
   const response = await fetch(API + '/' + path, {
     cache: 'no-store',
     credentials: 'same-origin',
@@ -257,18 +266,42 @@ export async function call(path, init) {
     throw new Error('服务返回的数据格式不对：' + text.slice(0, 80))
   }
   const curSessionId = String(store.sessionId || '').trim()
-  const sessionMatches = reqSessionId === curSessionId
-  if (!sessionMatches && (cleanPath === 'snapshot' || cleanPath === 'chief/view')) {
-    if (!response.ok || (value && value.ok === false)) {
-      const err = new Error((value && value.error) || ('HTTP ' + response.status))
+  const sessionMatches = reqSessionId === curSessionId && sessionGeneration === runtimeRefs.boundSessionGeneration
+  const lastAppliedId = teamSnapshotRequest ? appliedTeamSnapshotId : appliedSnapshotId
+  if ((!sessionMatches && (sessionBound || cleanPath === 'snapshot' || cleanPath === 'chief/view'))
+      || (requestId && requestId < lastAppliedId)) return null
+  if (teamSnapshotRequest || teamAction) {
+    if (!response.ok || value?.ok === false) {
+      const err = new Error(value?.error || ('HTTP ' + response.status))
       err.status = response.status
       err.payload = value
       throw err
     }
-    return null
+    if (teamSnapshotRequest) appliedTeamSnapshotId = requestId
+    if (!value) return value
+    if (teamSnapshotRequest && value.teamView) {
+      patch({
+        teamSnapshot: {
+          ...value.teamView,
+          sessionId: reqSessionId,
+          taskIds: value.taskIds || (value.board?.tasks || []).map(task => task.id),
+        },
+        teamSnapshotError: false,
+      })
+    } else if (teamAction && store.teamSnapshot?.sessionId === reqSessionId) {
+      // A poll started before this action may still carry the previous roster or board.
+      appliedTeamSnapshotId = ++snapshotRequestId
+      patch({ teamSnapshot: {
+        ...store.teamSnapshot,
+        ...(value.board ? { taskIds: (value.board.tasks || []).map(task => task.id) } : {}),
+      } })
+    }
+    if (teamAction) return value
+  } else {
+    if (requestId && response.ok && value && value.ok !== false) appliedSnapshotId = requestId
+    if (value && value.board) patch({ board: value.board })
+    if (value && Array.isArray(value.subagents)) patch({ subagents: value.subagents })
   }
-  if (value && value.board) patch({ board: value.board })
-  if (value && Array.isArray(value.subagents)) patch({ subagents: value.subagents })
   if (value && value.agentIdentity) patch({ agentIdentity: value.agentIdentity })
   if (value && value.boundaries) patch({ boundaries: value.boundaries })
   if (value && Array.isArray(value.guardWalls)) patch({ guardWalls: value.guardWalls })

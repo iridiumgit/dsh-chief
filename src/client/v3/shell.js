@@ -61,6 +61,7 @@ import { Icon, ChiefErrorBoundary, SearchDrawer } from '../components/common.js'
 import { PortabilityPanel } from '../components/PortabilityPanel.js'
 import { ModelPickerPopover, SuggestionBanner } from '../components/modals.js'
 import { TasksTab } from '../tabs/tasks.js'
+import { TeamTab } from '../tabs/team.js'
 import { HandoffTab } from '../tabs/plan.js'
 import { BoundariesTab } from '../tabs/boundaries.js'
 import { ChiefTab, ChiefComposerBar } from '../tabs/chief.js'
@@ -167,6 +168,18 @@ const CUI_PRIMARY_NAV = [
     tipMetaEn: 'Continue in New Chat',
     tipZh: '管理独立任务线、查看正在后台运行的对话，可带着进度换新对话。',
     tipEn: 'Manage independent task lines, monitor running sessions, and continue in a new chat.',
+    key: 'team',
+    icon: 'team',
+    zh: '团队',
+    en: 'Team',
+    subZh: '编制与成员',
+    subEn: 'Formation & Members',
+    tipTitleZh: '团队工作台',
+    tipTitleEn: 'Team Workspace',
+    tipMetaZh: '成员与通讯',
+    tipMetaEn: 'Members & Activity',
+    tipZh: '应用团队编制，查看成员会话与工作记录。',
+    tipEn: 'Apply a formation and inspect member sessions and records.',
   },
   {
     key: 'peers',
@@ -877,6 +890,8 @@ export function CuiWorkbench({
             })
           : curTabKey === 'chief'
             ? h(ChiefTab, { board, view, themeId: v3Theme })
+            : curTabKey === 'team'
+              ? h(TeamTab, { key: view.sessionId || '', view })
             : curTabKey === 'peers'
               ? h(PeersTab, {
                   key: view.sessionId,

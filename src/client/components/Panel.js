@@ -892,8 +892,8 @@ function PanelInner(props) {
           focusSecInput()
           return
         }
-        if (/^[1-6]$/.test(key)) {
-          const tabByDigit = ['chief', 'tasks', 'missions', 'peers', 'archive', 'extmem']
+        if (/^[1-7]$/.test(key)) {
+          const tabByDigit = ['chief', 'tasks', 'missions', 'team', 'peers', 'archive', 'extmem']
           const targetTab = tabByDigit[Number(key) - 1]
           if (targetTab) {
             e.preventDefault()

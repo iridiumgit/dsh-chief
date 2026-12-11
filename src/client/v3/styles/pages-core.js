@@ -298,6 +298,7 @@ export const CSS_CUI_PAGES_CORE = `
     display: grid;
     grid-template-columns: repeat(var(--cui-settings-cols, 5), minmax(0, 1fr));
     gap: 3px;
+    overflow-x: auto;
   }
   .dnb-panel.cui-v3-host .dnb-seg.cui-settings-seg.cui-prm-seg {
     padding: 0 !important;

@@ -159,6 +159,11 @@ export function Icon({ name, size = 14, style, className = '', filled = false })
         h('path', { d: 'M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z' }),
         h('path', { d: 'M19 16l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z' }),
       )
+    case 'team':
+      return h('svg', props,
+        h('circle', { cx: 9, cy: 8, r: 3 }),
+        h('path', { d: 'M3 20v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2M16 5a3 3 0 0 1 0 6m1 3a4 4 0 0 1 4 4v2' }),
+      )
     case 'network':
       return h('svg', props,
         h('rect', { x: 9, y: 3, width: 6, height: 5, rx: 1.5 }),
@@ -591,9 +596,10 @@ export function SearchDrawer({ view }) {
     { cmdId: 'nav-chief', badge: bi('导航', 'Nav'), title: bi('切到 主页 (汇报与建议)', 'Go to Home (Brief & Q&A)'), hint: 'Alt+1', keywords: 'zhuye huibao home chief 1', run: () => patch({ tab: 'chief', settingsOpen: false, themeOpen: false, searchOpen: false }) },
     { cmdId: 'nav-tasks', badge: bi('导航', 'Nav'), title: bi('切到 任务 (目标与流光图)', 'Go to Tasks (Goal & Flow)'), hint: 'Alt+2', keywords: 'renwu tasks flow plan 2', run: () => patch({ tab: 'tasks', settingsOpen: false, themeOpen: false, searchOpen: false }) },
     { cmdId: 'nav-missions', badge: bi('导航', 'Nav'), title: bi('打开任务线', 'Open Task Lines'), hint: 'Alt+3', keywords: '线程 续跑 xiancheng renwuxian missions threads carryover 3', run: () => patch({ tab: 'missions', settingsOpen: false, themeOpen: false, searchOpen: false }) },
-    { cmdId: 'nav-peers', badge: bi('导航', 'Nav'), title: bi('切到 协同 (子代理与编队)', 'Go to Peers (Squad & Windows)'), hint: 'Alt+4', keywords: 'xietong peers squad subagent 4', run: () => patch({ tab: 'peers', settingsOpen: false, themeOpen: false, searchOpen: false }) },
-    { cmdId: 'nav-archive', badge: bi('导航', 'Nav'), title: bi('切到 资料 (档案柜与桌面)', 'Go to Docs (Archives & Desk)'), hint: 'Alt+5', keywords: 'ziliao docs archives desk 5', run: () => patch({ tab: 'archive', settingsOpen: false, themeOpen: false, searchOpen: false }) },
-    { cmdId: 'nav-extmem', badge: bi('导航', 'Nav'), title: bi('切到 记忆 (私密记忆与星图)', 'Go to Memory (Private Vault)'), hint: 'Alt+6', keywords: 'jiyi memory starfield 6', run: () => patch({ tab: 'extmem', settingsOpen: false, themeOpen: false, searchOpen: false }) },
+    { cmdId: 'nav-team', badge: bi('导航', 'Nav'), title: bi('切到 团队', 'Go to Team'), hint: 'Alt+4', keywords: 'tuandui team members 4', run: () => patch({ tab: 'team', settingsOpen: false, themeOpen: false, searchOpen: false }) },
+    { cmdId: 'nav-peers', badge: bi('导航', 'Nav'), title: bi('切到 协同 (子代理与编队)', 'Go to Peers (Squad & Windows)'), hint: 'Alt+5', keywords: 'xietong peers squad subagent 5', run: () => patch({ tab: 'peers', settingsOpen: false, themeOpen: false, searchOpen: false }) },
+    { cmdId: 'nav-archive', badge: bi('导航', 'Nav'), title: bi('切到 资料 (档案柜与桌面)', 'Go to Docs (Archives & Desk)'), hint: 'Alt+6', keywords: 'ziliao docs archives desk 6', run: () => patch({ tab: 'archive', settingsOpen: false, themeOpen: false, searchOpen: false }) },
+    { cmdId: 'nav-extmem', badge: bi('导航', 'Nav'), title: bi('切到 记忆 (私密记忆与星图)', 'Go to Memory (Private Vault)'), hint: 'Alt+7', keywords: 'jiyi memory starfield 7', run: () => patch({ tab: 'extmem', settingsOpen: false, themeOpen: false, searchOpen: false }) },
     { cmdId: 'nav-boundaries', badge: bi('安全', 'Guard'), title: bi('打开 安全边界与物理拦截墙', 'Open Safety Guards & Walls'), hint: '', keywords: 'anquan guard walls boundaries', run: () => patch({ tab: 'boundaries', settingsOpen: false, themeOpen: false, searchOpen: false }) },
     { cmdId: 'nav-settings', badge: bi('设置', 'Pref'), title: bi('打开 偏好设置', 'Open Preferences'), hint: '', keywords: 'shezhi settings pref', run: () => patch({ settingsOpen: true, themeOpen: false, searchOpen: false }) },
     { cmdId: 'nav-extensions', badge: bi('工坊', 'DIY'), title: bi('打开 DIY 工坊', 'Open DIY workshop'), hint: '', keywords: 'kuozhan chajian banlv pet extensions addons diy theme palette skin gongfang 壁纸 自由调色 预设包 提示词 拦截墙 插件', run: () => patch({ tab: 'extensions', settingsOpen: false, themeOpen: false, searchOpen: false }) },

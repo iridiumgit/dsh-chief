@@ -37,7 +37,9 @@ import {
   fetchRemotePagerStatusApi,
   testRemotePagerApi,
   sendRemotePagerDigestApi,
+  TEAM_PRESET_SETTINGS_TAB,
 } from '../api.js'
+import { TeamPresetsSettings } from './team-presets.js'
 import {
   fireChiefAlertNotification,
   getNotificationPermissionState,
@@ -75,8 +77,8 @@ export function HandoffTab({ view, themeId = '' }) {
   const isSimpleMode = (view.uiExperienceMode || store.uiExperienceMode || 'simple') !== 'expert'
   const rawSettingsTab = (view && view.settingsSubTab) || 'basics'
   const allowedSettingsTabs = isSimpleMode
-    ? ['basics', 'voice', 'notify', 'safety']
-    : ['basics', 'voice', 'notify', 'maintenance', 'safety']
+    ? ['basics', 'voice', 'notify', TEAM_PRESET_SETTINGS_TAB, 'safety']
+    : ['basics', 'voice', 'notify', 'maintenance', TEAM_PRESET_SETTINGS_TAB, 'safety']
   const settingsTab = allowedSettingsTabs.includes(rawSettingsTab) ? rawSettingsTab : 'basics'
   const setSettingsTab = next => patch({ settingsSubTab: next })
 
@@ -202,6 +204,7 @@ export function HandoffTab({ view, themeId = '' }) {
     { key: 'voice', icon: 'mic', label: bi('语音', 'Voice'), tip: bi('语音播报与开放语音识别引擎', 'TTS playback & Open STT') },
     { key: 'notify', icon: 'mail', label: bi('通知', 'Alerts'), tip: bi('桌面提醒与手机远程传呼', 'Alerts & remote pager') },
     ...(!isSimpleMode ? [{ key: 'maintenance', icon: 'refresh', label: bi('维护', 'Upkeep'), tip: bi('上下文压缩、子代理沉淀与自动化设置', 'Context compaction, subagent retire & automation') }] : []),
+    { key: TEAM_PRESET_SETTINGS_TAB, icon: 'team', label: bi('团队预设', 'Team presets'), tip: bi('预设列表、编制与角色/成员模型配置', 'Preset list, roster & member model config') },
     { key: 'safety', icon: 'shield', label: bi('安全', 'Safety'), tip: bi('安全拦截总开关、花费统计与托管上限', 'Safety guards, usage & budget cap') },
   ]
 
@@ -2118,6 +2121,10 @@ export function HandoffTab({ view, themeId = '' }) {
       ),
     ),
         )
+      : null,
+    // ---------------- TAB 6: TEAM PRESETS ----------------
+    settingsTab === TEAM_PRESET_SETTINGS_TAB
+      ? h(TeamPresetsSettings, { view })
       : null,
   )
 }

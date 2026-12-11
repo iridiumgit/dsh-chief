@@ -12,6 +12,7 @@ import { CSS_CUI_PRISM } from './styles/prism.js'
 import { CSS_CUI_CLASS } from './styles/class-theme.js'
 import { CSS_CUI_INTERACTIONS } from './styles/interactions.js'
 import { CSS_CUI_PAGES } from './pages-styles.js'
+import { CSS_CUI_TEAM } from './styles/team.js'
 
 export const CSS_CUI_V3 = [
   CSS_CUI_SHELL_BASE,
@@ -21,6 +22,7 @@ export const CSS_CUI_V3 = [
   CSS_CUI_PRISM,
   CSS_CUI_CLASS,
   CSS_CUI_INTERACTIONS,
+  CSS_CUI_TEAM,
 ].join('\n')
 
 const CUI_RESOLVED_CSS = expandLightThemeSelectors(CSS_CUI_V3 + '\n' + CSS_CUI_PAGES)

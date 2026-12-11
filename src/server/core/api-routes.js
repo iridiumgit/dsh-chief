@@ -15,6 +15,7 @@ import {
   getFlippedOutPrecipitatedForSession,
 } from '../memory/archives.js'
 import { API, BODY_LIMIT } from '../board/board-schema.js'
+import { projectTeamMembers, projectTeamRecords } from './team-monitor.js'
 import {
   handleSnapshot,
   handleDigest,
@@ -350,6 +351,11 @@ export function createApiRoutes(deps) {
       resolveAgentIdentity,
       resolveEffectiveHandoff,
       resolveRootSessionId,
+      resolveTeamMemberScope: deps.resolveTeamMemberScope,
+      projectTeamRecords: deps.projectTeamRecords || projectTeamRecords,
+      projectTeamMembers: deps.projectTeamMembers || projectTeamMembers,
+      getTeamRoleInstances: deps.getTeamRoleInstances,
+      validateTeamMemberLaunch: deps.validateTeamMemberLaunch,
       runAction,
       saveBoard,
       sessionName,

@@ -14,6 +14,12 @@
 
 import path from 'node:path'
 import {
+  normalizeTeamPreset,
+  normalizePresetCategory,
+  normalizeTeamFormation,
+  seedBuiltinPresets,
+} from './team-presets.js'
+import {
   DEFAULT_CHIEF_PERMISSION_MODE,
   normalizePermissionMode,
   normalizeAuditRecord,
@@ -1474,6 +1480,67 @@ export function normalizeTacticalModes(raw) {
   }
 }
 
+export const TEAM_MEMBER_EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh']
+
+export function normalizeTeamMember(raw) {
+  const name = typeof raw?.name === 'string' ? raw.name.trim() : ''
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(name) || /^(lead|agent|operator|user|human|chief)$|^session-/.test(name) || name.endsWith('-')) return null
+  return {
+    name,
+    role: clamp(raw.role, 80),
+    prompt: cleanMultiline(raw.prompt, 4000),
+    provider: clamp(raw.provider, 80) || 'spawn',
+    preset: clamp(raw.preset, 80),
+    effort: TEAM_MEMBER_EFFORTS.includes(raw.effort) ? raw.effort : '',
+  }
+}
+
+const DEFAULT_TEAM_MEMBERS = [
+  { name: 'researcher', role: '研究员', prompt: '调查任务范围内的资料与现状，区分事实、推断和未知项，并附上可复核的来源。' },
+  { name: 'engineer', role: '工程师', prompt: '按任务范围实现改动，沿用项目约定，验证结果并汇报改动和测试。' },
+  { name: 'reviewer', role: '审查员', prompt: '独立核对交付物与验收条件，按严重程度报告可复核的问题和未验证项。' },
+  { name: 'qa', role: '测试员', prompt: '依据验收条件执行验证，记录步骤、结果、失败证据及未覆盖范围。' },
+]
+
+export function getTeamMembers(state, scope) {
+  const libraries = state.config.teamMemberLibraries
+  return scope && Object.hasOwn(libraries, scope) ? libraries[scope] : DEFAULT_TEAM_MEMBERS.map(normalizeTeamMember)
+}
+
+/** Presets for one DSH workspace; shipped seeds are appended when missing. */
+export function getWorkspaceTeamPresetsFrom(cfg, scope) {
+  const raw = cfg && cfg.teamPresetLibraries && scope ? cfg.teamPresetLibraries[scope] : null
+  const suppressed = cfg && cfg.teamPresetSuppressed && scope ? cfg.teamPresetSuppressed[scope] : []
+  const rows = Array.isArray(raw) ? raw : []
+  return seedBuiltinPresets([...new Map(rows.map(row => normalizeTeamPreset(row)).filter(Boolean).map(row => [row.id, row])).values()], suppressed)
+}
+
+export function getWorkspaceTeamPresets(state, scope) {
+  const cfg = state && state.config ? state.config : {}
+  return getWorkspaceTeamPresetsFrom(cfg, scope)
+}
+
+/** { mode: 'dynamic'|'fixed', presetId } — fixed downgrades when the preset is gone. */
+export function getWorkspaceTeamFormation(state, scope) {
+  const cfg = state && state.config ? state.config : {}
+  const stored = cfg.teamFormations && scope ? cfg.teamFormations[scope] : null
+  return normalizeTeamFormation(stored, getWorkspaceTeamPresetsFrom(cfg, scope))
+}
+
+export function getWorkspaceTeamCategories(state, scope) {
+  const cfg = state && state.config ? state.config : {}
+  const stored = cfg.teamPresetCategories && scope ? cfg.teamPresetCategories[scope] : null
+  const rows = Array.isArray(stored) ? stored : []
+  const defaults = [{ id: 'plugin', name: '插件内置', builtin: true }]
+  return [...defaults, ...rows.filter(row => row && row.id !== 'plugin')]
+}
+
+export function getWorkspaceTeamPresetRevision(state, scope) {
+  const cfg = state && state.config ? state.config : {}
+  const value = cfg.teamPresetRevisions && scope ? cfg.teamPresetRevisions[scope] : 0
+  return Number.isFinite(Number(value)) ? Math.max(0, Math.trunc(Number(value))) : 0
+}
+
 export function normalizeState(raw) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const cfg = src.config && typeof src.config === 'object' ? src.config : {}
@@ -1523,6 +1590,28 @@ export function normalizeState(raw) {
       managedBudgetMaxTokens: normalizeManagedBudgetTokens(cfg.managedBudgetMaxTokens),
       thinkingEffort: normalizeThinkingEffort(cfg.thinkingEffort),
       teamEffortMode: normalizeTeamEffortMode(cfg.teamEffortMode),
+      teamMemberLibraries: Object.fromEntries(Object.entries(cfg.teamMemberLibraries || {})
+        .filter(([, rows]) => Array.isArray(rows))
+        .map(([scope, rows]) => [scope, [...new Map(rows.map(normalizeTeamMember).filter(Boolean).map(row => [row.name, row])).values()]])),
+      teamPresetLibraries: Object.fromEntries(Object.entries(cfg.teamPresetLibraries || {})
+        .filter(([, rows]) => Array.isArray(rows))
+        .map(([scope, rows]) => {
+          const presets = [...new Map(rows.map(row => normalizeTeamPreset(row)).filter(Boolean).map(row => [row.id, row])).values()].slice(0, 64)
+          const rawSuppressed = cfg.teamPresetSuppressed && Array.isArray(cfg.teamPresetSuppressed[scope]) ? cfg.teamPresetSuppressed[scope] : []
+          return [scope, seedBuiltinPresets(presets, rawSuppressed)]
+        })),
+      teamPresetCategories: Object.fromEntries(Object.entries(cfg.teamPresetCategories || {})
+        .filter(([, rows]) => Array.isArray(rows))
+        .map(([scope, rows]) => [scope, [...new Map(rows.map(normalizePresetCategory).filter(Boolean).map(row => [row.id, row])).values()]])),
+      teamFormations: Object.fromEntries(Object.entries(cfg.teamFormations || {})
+        .filter(([, row]) => row && typeof row === 'object')
+        .map(([scope, row]) => [scope, normalizeTeamFormation(row, getWorkspaceTeamPresetsFrom(cfg, scope))])),
+      teamPresetSuppressed: Object.fromEntries(Object.entries(cfg.teamPresetSuppressed || {})
+        .filter(([, ids]) => Array.isArray(ids))
+        .map(([scope, ids]) => [scope, [...new Set(ids.map(id => String(id || '').trim()).filter(Boolean))]])),
+      teamPresetRevisions: Object.fromEntries(Object.entries(cfg.teamPresetRevisions || {})
+        .filter(([, value]) => Number.isFinite(Number(value)))
+        .map(([scope, value]) => [scope, Math.max(0, Math.trunc(Number(value)))])),
       stopped,
       permissionMode: DEFAULT_CHIEF_PERMISSION_MODE,
       autoPilot: !stopped && paceMode === 'auto',
