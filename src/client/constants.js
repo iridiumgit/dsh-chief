@@ -156,6 +156,12 @@ export const SIX_GOAL_ROWS_META = [
 
 export const DOCK_POLL_MS = 600
 
+/** 看板全量快照轮询间隔。载荷约 400KB，降频以省服务端序列化开销；用户操作后由 refresh() 立即刷新。 */
+export const BOARD_POLL_MS = 15000
+
+/** 团队页快照轮询间隔。载荷为 view=team 子集（比全量轻），但团队页常驻打开，同样按 15s 兜底；首次挂载与用户操作仍即时。 */
+export const TEAM_POLL_MS = 15000
+
 export const DEFAULT_UI_SKIN = 'glass'
 
 export const UI_SKIN_OPTIONS = [

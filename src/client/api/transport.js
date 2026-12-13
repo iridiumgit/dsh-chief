@@ -244,12 +244,12 @@ let snapshotRequestId = 0
 let appliedSnapshotId = 0
 let appliedTeamSnapshotId = 0
 
-export async function call(path, init, { sessionBound = false } = {}) {
+export async function call(path, init, { sessionBound = false, instanceScoped = false } = {}) {
   const [cleanPath, query] = String(path || '').split('?')
   const teamAction = sessionBound && cleanPath === 'action'
   const snapshotView = cleanPath === 'snapshot' ? new URLSearchParams(query).get('view') : null
   const teamSnapshotRequest = snapshotView === 'team'
-  const reqSessionId = extractRequestSessionId(path, init)
+  const reqSessionId = instanceScoped ? '' : extractRequestSessionId(path, init)
   const requestId = cleanPath === 'snapshot' && (!snapshotView || teamSnapshotRequest) ? ++snapshotRequestId : 0
   const sessionGeneration = runtimeRefs.boundSessionGeneration
   const response = await fetch(API + '/' + path, {
@@ -268,15 +268,17 @@ export async function call(path, init, { sessionBound = false } = {}) {
   const curSessionId = String(store.sessionId || '').trim()
   const sessionMatches = reqSessionId === curSessionId && sessionGeneration === runtimeRefs.boundSessionGeneration
   const lastAppliedId = teamSnapshotRequest ? appliedTeamSnapshotId : appliedSnapshotId
-  if ((!sessionMatches && (sessionBound || cleanPath === 'snapshot' || cleanPath === 'chief/view'))
-      || (requestId && requestId < lastAppliedId)) return null
-  if (teamSnapshotRequest || teamAction) {
+  if (!instanceScoped && ((!sessionMatches && (sessionBound || cleanPath === 'snapshot' || cleanPath === 'chief/view'))
+      || (requestId && requestId < lastAppliedId))) return null
+  if (instanceScoped || teamSnapshotRequest || teamAction) {
     if (!response.ok || value?.ok === false) {
       const err = new Error(value?.error || ('HTTP ' + response.status))
       err.status = response.status
       err.payload = value
       throw err
     }
+    // Shared settings responses belong to the caller, outside the active board state.
+    if (instanceScoped) return value
     if (teamSnapshotRequest) appliedTeamSnapshotId = requestId
     if (!value) return value
     if (teamSnapshotRequest && value.teamView) {

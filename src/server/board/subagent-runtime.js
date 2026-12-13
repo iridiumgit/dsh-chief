@@ -738,7 +738,7 @@ export function createSubagentRuntime(deps) {
   }
 
   function getWorkspaceTeamMembers(runtime, sessionId) {
-    return getTeamMembers(loadChiefState(), resolveTeamMemberScope(runtime, sessionId))
+    return getTeamMembers(loadChiefState())
   }
 
   function getSessionCwd(runtime, sessionId) {
@@ -1693,8 +1693,8 @@ export function createSubagentRuntime(deps) {
       if (name && !taskByName.has(name)) taskByName.set(name, task)
     }
     const baseNames = new Set()
-    for (const row of getTeamMembers(state, scope)) if (row?.name) baseNames.add(row.name)
-    for (const row of resolveTeamRoster(state, scope).roleLibrary) if (row?.name) baseNames.add(row.name)
+    for (const row of getTeamMembers(state)) if (row?.name) baseNames.add(row.name)
+    for (const row of resolveTeamRoster(state, rootId).roleLibrary) if (row?.name) baseNames.add(row.name)
 
     const byRole = Object.create(null)
     const all = []
@@ -1776,12 +1776,11 @@ export function createSubagentRuntime(deps) {
   async function resolveTeamFormationView(runtime, sessionId) {
     const rt = runtime || deps.hostState.activeRuntime
     const rootId = resolveRootSessionId(sessionId) || String(sessionId || '').trim()
-    const scope = resolveTeamMemberScope(rt, rootId)
     let instances = { byRole: {}, all: [] }
     try { instances = await getTeamRoleInstances(rt, rootId) } catch {}
     let roster
     try {
-      roster = resolveTeamRoster(loadChiefState(), scope, { instancesByRole: instances.byRole })
+      roster = resolveTeamRoster(loadChiefState(), rootId, { instancesByRole: instances.byRole })
     } catch {
       roster = { mode: 'dynamic', presetId: '', preset: null, fixed: false, roleLibrary: [], includedRoles: [], roles: [], other: synthesizeOtherRole() }
     }
@@ -1910,9 +1909,8 @@ export function createSubagentRuntime(deps) {
     let dispatchRoster = null
     if (action === 'task.dispatch') {
       try {
-        const scope = resolveTeamMemberScope(rt, sessionRootId)
         const inst = await getTeamRoleInstances(rt, sessionRootId)
-        dispatchRoster = resolveTeamRoster(loadChiefState(), scope, { instancesByRole: inst.byRole })
+        dispatchRoster = resolveTeamRoster(loadChiefState(), sessionRootId, { instancesByRole: inst.byRole })
       } catch { dispatchRoster = null }
     }
     const fixedMode = Boolean(dispatchRoster && dispatchRoster.fixed)

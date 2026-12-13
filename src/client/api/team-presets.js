@@ -8,33 +8,31 @@
 
 import { call } from './transport.js'
 
-async function teamPresetAction(session, payload) {
+function teamPresetAction(payload) {
   return call('action', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ by: 'user', ...payload, session: session || '' }),
-  }, { sessionBound: true })
+    body: JSON.stringify({ by: 'user', ...payload }),
+  }, { instanceScoped: true })
 }
 
 /** Load the full team-preset view for the settings page. */
-export async function loadTeamPresetView(sessionId) {
-  const params = new URLSearchParams({ view: 'team-presets' })
-  if (sessionId) params.set('session', sessionId)
-  const result = await call('snapshot?' + params.toString())
+export async function loadTeamPresetView() {
+  const result = await call('snapshot?view=team-presets', undefined, { instanceScoped: true })
   if (!result || !result.teamPresetView) throw new Error('团队预设暂不可用。')
   return result.teamPresetView
 }
 
-export function fetchTeamPresetModels(sessionId, provider = '') {
-  return teamPresetAction(sessionId, { action: 'team.catalog.models', provider })
+export function fetchTeamPresetModels(provider = '') {
+  return teamPresetAction({ action: 'team.catalog.models', provider })
 }
 
-export function fetchTeamPresetEfforts(sessionId) {
-  return teamPresetAction(sessionId, { action: 'team.catalog.efforts' })
+export function fetchTeamPresetEfforts() {
+  return teamPresetAction({ action: 'team.catalog.efforts' })
 }
 
-export function saveTeamPreset(sessionId, preset, originalId, revision) {
-  return teamPresetAction(sessionId, {
+export function saveTeamPreset(preset, originalId, revision) {
+  return teamPresetAction({
     action: 'team.preset.save',
     preset,
     originalId: originalId || '',
@@ -42,30 +40,30 @@ export function saveTeamPreset(sessionId, preset, originalId, revision) {
   })
 }
 
-export function removeTeamPreset(sessionId, id, revision) {
-  return teamPresetAction(sessionId, { action: 'team.preset.remove', id, revision })
+export function removeTeamPreset(id, revision) {
+  return teamPresetAction({ action: 'team.preset.remove', id, revision })
 }
 
-export function exportTeamPreset(sessionId, id) {
-  return teamPresetAction(sessionId, { action: 'team.preset.export', id })
+export function exportTeamPreset(id) {
+  return teamPresetAction({ action: 'team.preset.export', id })
 }
 
-export function importPreviewTeamPreset(sessionId, json, asName) {
-  return teamPresetAction(sessionId, { action: 'team.preset.import', mode: 'preview', json, asName })
+export function importPreviewTeamPreset(json, asName) {
+  return teamPresetAction({ action: 'team.preset.import', mode: 'preview', json, asName })
 }
 
-export function importTeamPreset(sessionId, { json, mode = 'new', asName = '', id = '', revision }) {
-  return teamPresetAction(sessionId, { action: 'team.preset.import', json, mode, asName, id, revision })
+export function importTeamPreset({ json, mode = 'new', asName = '', id = '', revision }) {
+  return teamPresetAction({ action: 'team.preset.import', json, mode, asName, id, revision })
 }
 
-export function restoreTeamPreset(sessionId, id, revision) {
-  return teamPresetAction(sessionId, { action: 'team.preset.restore', id, revision })
+export function restoreTeamPreset(id, revision) {
+  return teamPresetAction({ action: 'team.preset.restore', id, revision })
 }
 
-export function saveTeamCategory(sessionId, category, revision) {
-  return teamPresetAction(sessionId, { action: 'team.category.save', category, revision })
+export function saveTeamCategory(category, revision) {
+  return teamPresetAction({ action: 'team.category.save', category, revision })
 }
 
-export function removeTeamCategory(sessionId, id, revision) {
-  return teamPresetAction(sessionId, { action: 'team.category.remove', id, revision })
+export function removeTeamCategory(id, revision) {
+  return teamPresetAction({ action: 'team.category.remove', id, revision })
 }

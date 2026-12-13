@@ -48,8 +48,8 @@ import {
 
 export const TEAM_PRESET_SETTINGS_TAB = 'team-presets'
 
-export async function refreshTeam(sessionId) {
-  const generation = runtimeRefs.boundSessionGeneration
+export async function refreshTeam(sessionId, generation = runtimeRefs.boundSessionGeneration) {
+  if (!sessionId || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return
   try {
     const result = await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }))
     if (!result || result.teamView) return
@@ -69,16 +69,16 @@ export async function loadTeamRecords(sessionId, roleId, instanceId) {
   return result.teamRecords
 }
 
-export async function updateTeamFormation(sessionId, formation) {
+export async function updateTeamFormation(sessionId, formation, generation = runtimeRefs.boundSessionGeneration) {
+  if (!sessionId || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return null
   const result = await call('action', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ action: 'team.formation.set', ...formation, session: sessionId, by: 'user' }),
   }, { sessionBound: true })
-  if (result && sessionId === store.sessionId) {
-    await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }).toString())
-  }
-  return result
+  if (!result || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return null
+  await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }).toString())
+  return sessionId === store.sessionId && generation === runtimeRefs.boundSessionGeneration ? result : null
 }
 
 export function openTeamPresetSettings() {

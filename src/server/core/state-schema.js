@@ -18,6 +18,7 @@ import {
   normalizePresetCategory,
   normalizeTeamFormation,
   seedBuiltinPresets,
+  builtinTeamPresetSeed,
 } from './team-presets.js'
 import {
   DEFAULT_CHIEF_PERMISSION_MODE,
@@ -1502,44 +1503,365 @@ const DEFAULT_TEAM_MEMBERS = [
   { name: 'qa', role: '测试员', prompt: '依据验收条件执行验证，记录步骤、结果、失败证据及未覆盖范围。' },
 ]
 
-export function getTeamMembers(state, scope) {
-  const libraries = state.config.teamMemberLibraries
-  return scope && Object.hasOwn(libraries, scope) ? libraries[scope] : DEFAULT_TEAM_MEMBERS.map(normalizeTeamMember)
+// ---------------------------------------------------------------------------
+// Team stores: GLOBAL preset/category/member libraries (instance-wide, shared
+// across every DSH workspace) plus PER-SESSION formation (the dynamic/fixed
+// roster choice). Historically these lived per workspace scope
+// (config.teamPresetLibraries[scope] etc.); resolveGlobalTeamStores() migrates
+// those legacy per-scope maps into one global set the first time it runs, then
+// reads the already-globalized keys on every later call (idempotent).
+// ---------------------------------------------------------------------------
+
+/** Content-equality for presets, ignoring id/revision/builtin bookkeeping. */
+/** Content fingerprint over the semantic (non-id) fields of a normalized preset. */
+function presetFingerprint(p) {
+  return p ? JSON.stringify({
+    name: p.name, description: p.description, category: p.category,
+    metadata: p.metadata, officialSkills: p.officialSkills,
+    captain: p.captain, members: p.members,
+  }) : 'null'
 }
 
-/** Presets for one DSH workspace; shipped seeds are appended when missing. */
-export function getWorkspaceTeamPresetsFrom(cfg, scope) {
-  const raw = cfg && cfg.teamPresetLibraries && scope ? cfg.teamPresetLibraries[scope] : null
-  const suppressed = cfg && cfg.teamPresetSuppressed && scope ? cfg.teamPresetSuppressed[scope] : []
-  const rows = Array.isArray(raw) ? raw : []
-  return seedBuiltinPresets([...new Map(rows.map(row => normalizeTeamPreset(row)).filter(Boolean).map(row => [row.id, row])).values()], suppressed)
+function samePresetData(a, b) {
+  return presetFingerprint(a) === presetFingerprint(b)
 }
 
-export function getWorkspaceTeamPresets(state, scope) {
+/** The shipped seed for `id` normalized the same way a stored row is, so the
+ * pristine-vs-custom comparison is apples-to-apples (raw seed metadata differs). */
+function normalizedBuiltinSeed(id) {
+  const raw = builtinTeamPresetSeed(id)
+  return raw ? (normalizeTeamPreset(raw) || null) : null
+}
+
+/** Build a valid id of length <= maxLen by trimming the stem before a "-k" suffix. */
+function truncSuffix(base, used, maxLen, startK = 2) {
+  const b = String(base || '')
+  let k = startK
+  while (true) {
+    const suf = '-' + k
+    const stem = b.slice(0, Math.max(0, maxLen - suf.length)).replace(/-+$/, '')
+    let cand = stem + suf
+    if (!/^[a-z0-9]/i.test(cand)) cand = 'x' + cand
+    if (!used.has(cand) && cand.length <= maxLen) return cand
+    k += 1
+  }
+}
+
+/**
+ * Merge every legacy per-scope preset library into one, resolving id clashes.
+ * `catRemap` (from mergeCategories) is applied to each preset's category BEFORE
+ * fingerprinting, so the content fingerprint reflects the final category id.
+ *
+ * Migration rules:
+ *  - SAME (post-remap) content -> ONE canonical row, even across DIFFERENT ids.
+ *    The old id in each scope is recorded as an alias in `remap`
+ *    (`remap[`${scope}\u0000${oldId}`] = canonicalId`) so legacy archives can be
+ *    rewritten. Only migration does this; builtin identity is NOT merged with an
+ *    ordinary (non-builtin) mirror even when content matches.
+ *  - SAME id + DIFFERENT content -> keep BOTH; the later one gets a fresh id. All
+ *    source ids are pre-reserved so a rename never collides with another source
+ *    id (preserving an initial id that legitimately keeps a distinct same-name
+ *    content).
+ *  - Builtin override -> customized variant wins; pristine duplicate dropped;
+ *    two distinct customizations of one builtin -> both kept (2nd becomes custom).
+ * Returns { rows, remap }.
+ */
+function mergePresetLibraries(map, catRemap) {
+  const out = []
+  const byId = new Map()
+  const remap = new Map()
+  const variants = new Map() // builtin origId -> [canonicalId, ...]
+  const contentCanon = new Map() // fingerprint -> canonical preset (non-builtin only)
+
+  const scopes = Object.keys(map && typeof map === 'object' ? map : {}).filter(s => Array.isArray(map[s])).sort()
+
+  // Pre-occupy every genuine source id so truncSuffix renaming never steals one.
+  const reserved = new Set()
+  for (const scope of scopes) {
+    for (const raw of map[scope]) {
+      const np = normalizeTeamPreset(raw)
+      if (np && np.id) reserved.add(np.id)
+    }
+  }
+  const usedAll = () => new Set([...byId.keys(), ...reserved])
+
+  const pick = (origId, p) => {
+    const seedRaw = builtinTeamPresetSeed(origId)
+    if (!seedRaw) {
+      // Non-builtin: dedupe across ids purely by post-remap content.
+      const fp = presetFingerprint(p)
+      const canon = contentCanon.get(fp)
+      if (canon) return canon
+      let id = origId
+      if (byId.has(id)) id = truncSuffix(origId, usedAll(), 64, 2)
+      p.id = id; byId.set(id, p); out.push(p); contentCanon.set(fp, p); return p
+    }
+    // Builtin identity: never merged with ordinary mirrors; resolve per id.
+    // Compare against the NORMALIZED seed: a materialised pristine row has been
+    // through normalizeTeamPreset, so a raw seed would mis-compare its metadata.
+    const seed = normalizedBuiltinSeed(origId)
+    const ids = variants.get(origId) || []
+    for (const id of ids) { if (samePresetData(byId.get(id), p)) return byId.get(id) }
+    if (ids.length === 0) {
+      let id = origId
+      if (byId.has(id)) id = truncSuffix(origId, usedAll(), 64, 2)
+      p.id = id; byId.set(id, p); out.push(p); variants.set(origId, [id]); return p
+    }
+    const canonId = ids[0]
+    const canon = byId.get(canonId)
+    if (canon && samePresetData(canon, seed) && !samePresetData(p, seed)) {
+      p.id = canonId
+      const idx = out.indexOf(canon)
+      if (idx >= 0) out[idx] = p
+      byId.set(canonId, p)
+      return p
+    }
+    if (samePresetData(p, seed)) return canon // pristine dup of a customized builtin
+    p.builtin = false // second distinct customization -> keep as a custom preset
+    const id = truncSuffix(origId, usedAll(), 64, 2)
+    p.id = id; byId.set(id, p); out.push(p); ids.push(id); variants.set(origId, ids); return p
+  }
+
+  for (const scope of scopes) {
+    for (const raw of map[scope]) {
+      const p = normalizeTeamPreset(raw)
+      if (!p) continue
+      // Rewrite the category reference to this scope's canonical category id
+      // BEFORE dedup so per-scope category identity survives.
+      if (catRemap && catRemap.size) {
+        const key = `${scope}\u0000${p.category || ''}`
+        const next = catRemap.get(key)
+        if (next) p.category = next
+      }
+      const origId = p.id
+      const stored = pick(origId, p)
+      if (stored.id !== origId) remap.set(`${scope}\u0000${origId}`, stored.id)
+    }
+  }
+  return { rows: out, remap }
+}
+
+/**
+ * Global suppressed builtin ids = UNION of every scope's explicit delete
+ * markers, MINUS any id that some scope carries as a customized builtin
+ * override (customization always wins and must stay visible).
+ *
+ * Consequence (lead ruling): an auto-generated PRISTINE seed row in another
+ * scope does NOT resurrect a deleted builtin (order of seed materialization is
+ * irrelevant), while a real customized override of that builtin is kept visible
+ * rather than silently merged away. A record that exists only in a suppression
+ * map with no source keeps its deletion.
+ */
+function mergeSuppressed(librariesMap, suppressedMap, mergedPresets) {
+  const supCast = suppressedMap && typeof suppressedMap === 'object' ? suppressedMap : {}
+  const union = new Set()
+  for (const scope of Object.keys(supCast)) {
+    if (!Array.isArray(supCast[scope])) continue
+    for (const id of supCast[scope]) { const s = String(id || '').trim(); if (s) union.add(s) }
+  }
+  if (!union.size) return []
+  // Ids that a scope customized (kept as a real override) must stay visible.
+  // Compare against the NORMALIZED seed so an auto-generated pristine row (which
+  // has been through normalizeTeamPreset) is recognized as pristine, not custom.
+  const customized = new Set()
+  for (const p of (Array.isArray(mergedPresets) ? mergedPresets : [])) {
+    if (!p || !p.id) continue
+    const seedNorm = normalizedBuiltinSeed(p.id)
+    if (seedNorm && !samePresetData(p, seedNorm)) customized.add(p.id)
+  }
+  return [...union].filter(id => !customized.has(id))
+}
+
+/** Merge categories; same id + different name keeps BOTH (fresh id) and returns remap. */
+function mergeCategories(map) {
+  const out = []
+  const byId = new Map()
+  const remap = new Map()
+  const variants = new Map() // origId -> [id, ...]
+  const scopes = Object.keys(map && typeof map === 'object' ? map : {}).sort()
+  for (const scope of scopes) {
+    if (!Array.isArray(map[scope])) continue
+    for (const raw of map[scope]) {
+      const c = normalizePresetCategory(raw)
+      if (!c || c.id === 'plugin') continue
+      const origId = c.id
+      const ids = variants.get(origId) || []
+      const dup = ids.find(id => byId.get(id) && byId.get(id).name === c.name)
+      if (dup) { remap.set(`${scope}\u0000${origId}`, dup); continue }
+      let id = origId
+      if (byId.has(id)) id = truncSuffix(origId, new Set(byId.keys()), 64, 2)
+      c.id = id; byId.set(id, c); out.push(c); ids.push(id); variants.set(origId, ids)
+      if (id !== origId) remap.set(`${scope}\u0000${origId}`, id)
+    }
+  }
+  return { rows: out, remap }
+}
+
+function sameMember(a, b) {
+  return a.role === b.role && a.prompt === b.prompt && a.provider === b.provider
+    && a.preset === b.preset && a.effort === b.effort
+}
+
+/**
+ * Merge member libraries; identical templates (same original name + same body)
+ * collapse into ONE regardless of scope order. Same name + DIFFERENT template
+ * keeps BOTH under a unique name. Content dedup is checked against EVERY row
+ * that shared the original name, so renamed variants never resurrect duplicates.
+ */
+function mergeMemberLibraries(map) {
+  const out = []
+  const usedNames = new Set()
+  const variants = new Map() // origName -> [memberObject, ...]
+  const scopes = Object.keys(map && typeof map === 'object' ? map : {}).sort()
+  for (const scope of scopes) {
+    if (!Array.isArray(map[scope])) continue
+    for (const raw of map[scope]) {
+      const m = normalizeTeamMember(raw)
+      if (!m) continue
+      const orig = m.name
+      const group = variants.get(orig) || []
+      if (group.some(x => sameMember(x, m))) continue // identical template already merged
+      let name = orig
+      let k = 2
+      while (usedNames.has(name)) {
+        const suf = '-' + k
+        name = orig.slice(0, Math.max(1, 32 - suf.length)).replace(/-+$/, '') + suf
+        k += 1
+      }
+      m.name = name
+      usedNames.add(name)
+      out.push(m)
+      group.push(m)
+      variants.set(orig, group)
+    }
+  }
+  return out
+}
+
+function maxRevision(map) {
+  let max = 0
+  for (const value of Object.values(map && typeof map === 'object' ? map : {})) {
+    const n = Number(value)
+    if (Number.isFinite(n) && n > max) max = Math.trunc(n)
+  }
+  return max
+}
+
+/** Preserve a legacy formation record verbatim (no activation, no downgrade). */
+function preserveFormation(row) {
+  const src = row && typeof row === 'object' ? row : {}
+  const mode = src.mode === 'fixed' ? 'fixed' : 'dynamic'
+  return { mode, presetId: mode === 'fixed' && typeof src.presetId === 'string' ? src.presetId : '' }
+}
+
+/**
+ * Resolve the instance-wide team stores from a (possibly legacy) config.
+ * New global keys win when present; otherwise the legacy per-scope maps are
+ * merged. This makes the migration run exactly once and never re-derive from
+ * stale per-scope maps after a delete.
+ */
+function resolveGlobalTeamStores(cfg) {
+  const c = cfg && typeof cfg === 'object' ? cfg : {}
+  // Categories first: their per-scope id remap must be applied to presets before
+  // preset dedup, so one preset referenced from two scopes under different cat
+  // names keeps both category references instead of collapsing.
+  let categories
+  let catRemap = new Map()
+  if (Array.isArray(c.teamPresetCategoriesGlobal)) {
+    categories = [...new Map(c.teamPresetCategoriesGlobal.map(normalizePresetCategory).filter(Boolean).map(r => [r.id, r])).values()].filter(r => r.id !== 'plugin')
+  } else {
+    const mc = mergeCategories(c.teamPresetCategories)
+    categories = mc.rows
+    catRemap = mc.remap
+  }
+  let presets
+  let remap = new Map()
+  if (Array.isArray(c.teamPresetLibrary)) {
+    presets = [...new Map(c.teamPresetLibrary.map(normalizeTeamPreset).filter(Boolean).map(p => [p.id, p])).values()]
+  } else {
+    const merged = mergePresetLibraries(c.teamPresetLibraries, catRemap)
+    presets = merged.rows
+    remap = merged.remap
+  }
+  const suppressed = Array.isArray(c.teamPresetSuppressedGlobal)
+    ? [...new Set(c.teamPresetSuppressedGlobal.map(id => String(id || '').trim()).filter(Boolean))]
+    : mergeSuppressed(c.teamPresetLibraries, c.teamPresetSuppressed, presets)
+  // Drop materialised PRISTINE seed rows whose id stays suppressed (seedBuiltinPresets
+  // only prevents re-seeding, it does not remove an already-merged pristine row).
+  // Customised overrides are never in `suppressed`, so they survive here.
+  if (suppressed.length) presets = presets.filter(p => !suppressed.includes(p.id))
+  const revision = Number.isFinite(Number(c.teamPresetRevision))
+    ? Math.max(0, Math.trunc(Number(c.teamPresetRevision)))
+    : maxRevision(c.teamPresetRevisions)
+  let members
+  let membersInitialized
+  if (Array.isArray(c.teamMemberLibrary)) {
+    // Presence of the global key means "explicitly configured" — an empty array
+    // is a real emptied library (must stay empty), not "fall back to defaults".
+    members = [...new Map(c.teamMemberLibrary.map(normalizeTeamMember).filter(Boolean).map(r => [r.name, r])).values()]
+    membersInitialized = true
+  } else {
+    members = mergeMemberLibraries(c.teamMemberLibraries)
+    membersInitialized = Object.values(c.teamMemberLibraries || {}).some(Array.isArray)
+  }
+  return { presets, suppressed, categories, revision, members, remap, membersInitialized }
+}
+
+/**
+ * Global (instance-wide) presets with shipped seeds appended when missing.
+ * On an already-normalized state the global key is authoritative, so we read it
+ * directly instead of re-running the (O(n)) legacy merge over every preset.
+ */
+export function getGlobalTeamPresets(state) {
   const cfg = state && state.config ? state.config : {}
-  return getWorkspaceTeamPresetsFrom(cfg, scope)
+  if (Array.isArray(cfg.teamPresetLibrary)) {
+    const suppressed = Array.isArray(cfg.teamPresetSuppressedGlobal) ? cfg.teamPresetSuppressedGlobal : []
+    const rows = cfg.teamPresetLibrary.map(normalizeTeamPreset).filter(Boolean)
+      .filter(p => !suppressed.includes(p.id))
+    return seedBuiltinPresets(rows, suppressed)
+  }
+  const stores = resolveGlobalTeamStores(cfg)
+  return seedBuiltinPresets(stores.presets, stores.suppressed)
 }
 
-/** { mode: 'dynamic'|'fixed', presetId } — fixed downgrades when the preset is gone. */
-export function getWorkspaceTeamFormation(state, scope) {
+export function getGlobalTeamCategories(state) {
   const cfg = state && state.config ? state.config : {}
-  const stored = cfg.teamFormations && scope ? cfg.teamFormations[scope] : null
-  return normalizeTeamFormation(stored, getWorkspaceTeamPresetsFrom(cfg, scope))
-}
-
-export function getWorkspaceTeamCategories(state, scope) {
-  const cfg = state && state.config ? state.config : {}
-  const stored = cfg.teamPresetCategories && scope ? cfg.teamPresetCategories[scope] : null
-  const rows = Array.isArray(stored) ? stored : []
   const defaults = [{ id: 'plugin', name: '插件内置', builtin: true }]
-  return [...defaults, ...rows.filter(row => row && row.id !== 'plugin')]
+  if (Array.isArray(cfg.teamPresetCategoriesGlobal)) {
+    return [...defaults, ...cfg.teamPresetCategoriesGlobal.map(normalizePresetCategory).filter(Boolean).filter(row => row.id !== 'plugin')]
+  }
+  const stores = resolveGlobalTeamStores(cfg)
+  return [...defaults, ...stores.categories.filter(row => row && row.id !== 'plugin')]
 }
 
-export function getWorkspaceTeamPresetRevision(state, scope) {
+export function getGlobalTeamPresetRevision(state) {
   const cfg = state && state.config ? state.config : {}
-  const value = cfg.teamPresetRevisions && scope ? cfg.teamPresetRevisions[scope] : 0
-  return Number.isFinite(Number(value)) ? Math.max(0, Math.trunc(Number(value))) : 0
+  if (Number.isFinite(Number(cfg.teamPresetRevision))) return Math.max(0, Math.trunc(Number(cfg.teamPresetRevision)))
+  return resolveGlobalTeamStores(cfg).revision
 }
+
+export function getGlobalTeamMembers(state) {
+  const cfg = state && state.config ? state.config : {}
+  // Direct read of the normalized global key: an empty array is a real emptied
+  // library (respect []), distinct from "never configured" which falls through.
+  if (Array.isArray(cfg.teamMemberLibrary)) {
+    return [...new Map(cfg.teamMemberLibrary.map(normalizeTeamMember).filter(Boolean).map(r => [r.name, r])).values()]
+  }
+  const stores = resolveGlobalTeamStores(cfg)
+  return stores.membersInitialized ? stores.members : DEFAULT_TEAM_MEMBERS.map(normalizeTeamMember)
+}
+
+/** Per-session formation { mode, presetId }; fixed downgrades if preset is gone. */
+export function getSessionTeamFormation(state, sessionId) {
+  const cfg = state && state.config ? state.config : {}
+  const sid = String(sessionId || '').trim()
+  const stored = sid && cfg.teamFormationsBySession && cfg.teamFormationsBySession[sid] ? cfg.teamFormationsBySession[sid] : null
+  return normalizeTeamFormation(stored, getGlobalTeamPresets(state))
+}
+
+// Backward-compatible name kept for callers that still import it: the "scope"
+// argument is ignored and the instance-global member library is returned.
+export function getTeamMembers(state, _owner) { return getGlobalTeamMembers(state) }
 
 export function normalizeState(raw) {
   const src = raw && typeof raw === 'object' ? raw : {}
@@ -1565,6 +1887,42 @@ export function normalizeState(raw) {
   const stopped = rawPace === 'stopped' || Boolean(cfg.stopped)
   const paceMode = stopped ? 'stopped' : rawPace
   const globalPlugRes = validatePolicyPluginList(cfg.policyPlugins)
+  // --- Team stores migration: global libraries + per-session formation ---
+  const teamStores = resolveGlobalTeamStores(cfg)
+  const teamPresetsSeeded = seedBuiltinPresets(teamStores.presets, teamStores.suppressed)
+  const rawBySession = cfg.teamFormationsBySession && typeof cfg.teamFormationsBySession === 'object' ? cfg.teamFormationsBySession : {}
+  const teamFormationsBySession = Object.fromEntries(Object.entries(rawBySession)
+    .filter(([sid, row]) => sid && row && typeof row === 'object')
+    .map(([sid, row]) => [sid, normalizeTeamFormation(row, teamPresetsSeeded)]))
+  const legacyFormationSrc = cfg.teamFormationsLegacy && typeof cfg.teamFormationsLegacy === 'object'
+    ? cfg.teamFormationsLegacy
+    : (cfg.teamFormations && typeof cfg.teamFormations === 'object' ? cfg.teamFormations : {})
+  const teamFormationsLegacy = Object.fromEntries(Object.entries(legacyFormationSrc)
+    .filter(([scope, row]) => scope && row && typeof row === 'object')
+    .map(([scope, row]) => {
+      const kept = preserveFormation(row)
+      // Rewrite a remapped presetId (same id, different data across scopes).
+      const mapped = teamStores.remap.get(`${scope}\u0000${kept.presetId}`)
+      return [scope, mapped ? { ...kept, presetId: mapped } : kept]
+    }))
+  // Inert, read-back snapshot of the legacy per-scope stores (kept once). It
+  // also records migration conflict decisions (id remaps, suppression choices)
+  // so a later reader can audit what was collapsed/kept without the old maps.
+  const legacySnapshot = (cfg.teamStoresLegacySnapshot && typeof cfg.teamStoresLegacySnapshot === 'object')
+    ? cfg.teamStoresLegacySnapshot
+    : {
+        teamPresetLibraries: cfg.teamPresetLibraries || {},
+        teamPresetCategories: cfg.teamPresetCategories || {},
+        teamPresetSuppressed: cfg.teamPresetSuppressed || {},
+        teamPresetRevisions: cfg.teamPresetRevisions || {},
+        teamMemberLibraries: cfg.teamMemberLibraries || {},
+        teamFormations: cfg.teamFormations || {},
+        migration: {
+          presetIdRemap: Object.fromEntries(teamStores.remap),
+          suppressedGlobal: teamStores.suppressed.slice(),
+          suppressedPerSource: cfg.teamPresetSuppressed || {},
+        },
+      }
   return {
     version: STATE_VERSION,
     config: {
@@ -1590,28 +1948,16 @@ export function normalizeState(raw) {
       managedBudgetMaxTokens: normalizeManagedBudgetTokens(cfg.managedBudgetMaxTokens),
       thinkingEffort: normalizeThinkingEffort(cfg.thinkingEffort),
       teamEffortMode: normalizeTeamEffortMode(cfg.teamEffortMode),
-      teamMemberLibraries: Object.fromEntries(Object.entries(cfg.teamMemberLibraries || {})
-        .filter(([, rows]) => Array.isArray(rows))
-        .map(([scope, rows]) => [scope, [...new Map(rows.map(normalizeTeamMember).filter(Boolean).map(row => [row.name, row])).values()]])),
-      teamPresetLibraries: Object.fromEntries(Object.entries(cfg.teamPresetLibraries || {})
-        .filter(([, rows]) => Array.isArray(rows))
-        .map(([scope, rows]) => {
-          const presets = [...new Map(rows.map(row => normalizeTeamPreset(row)).filter(Boolean).map(row => [row.id, row])).values()].slice(0, 64)
-          const rawSuppressed = cfg.teamPresetSuppressed && Array.isArray(cfg.teamPresetSuppressed[scope]) ? cfg.teamPresetSuppressed[scope] : []
-          return [scope, seedBuiltinPresets(presets, rawSuppressed)]
-        })),
-      teamPresetCategories: Object.fromEntries(Object.entries(cfg.teamPresetCategories || {})
-        .filter(([, rows]) => Array.isArray(rows))
-        .map(([scope, rows]) => [scope, [...new Map(rows.map(normalizePresetCategory).filter(Boolean).map(row => [row.id, row])).values()]])),
-      teamFormations: Object.fromEntries(Object.entries(cfg.teamFormations || {})
-        .filter(([, row]) => row && typeof row === 'object')
-        .map(([scope, row]) => [scope, normalizeTeamFormation(row, getWorkspaceTeamPresetsFrom(cfg, scope))])),
-      teamPresetSuppressed: Object.fromEntries(Object.entries(cfg.teamPresetSuppressed || {})
-        .filter(([, ids]) => Array.isArray(ids))
-        .map(([scope, ids]) => [scope, [...new Set(ids.map(id => String(id || '').trim()).filter(Boolean))]])),
-      teamPresetRevisions: Object.fromEntries(Object.entries(cfg.teamPresetRevisions || {})
-        .filter(([, value]) => Number.isFinite(Number(value)))
-        .map(([scope, value]) => [scope, Math.max(0, Math.trunc(Number(value)))])),
+      ...(teamStores.membersInitialized
+        ? { teamMemberLibrary: teamStores.members, teamMemberLibraryInitialized: true }
+        : {}),
+      teamPresetLibrary: teamPresetsSeeded,
+      teamPresetCategoriesGlobal: teamStores.categories,
+      teamPresetSuppressedGlobal: teamStores.suppressed,
+      teamPresetRevision: teamStores.revision,
+      teamFormationsBySession,
+      teamFormationsLegacy,
+      teamStoresLegacySnapshot: legacySnapshot,
       stopped,
       permissionMode: DEFAULT_CHIEF_PERMISSION_MODE,
       autoPilot: !stopped && paceMode === 'auto',

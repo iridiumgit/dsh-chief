@@ -76,8 +76,7 @@ function TpField({ label, children }) {
 
 const TP_FLEX_ROW = { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }
 
-export function TeamPresetsSettings({ view }) {
-  const session = (view && view.sessionId) || ''
+export function TeamPresetsSettings() {
   const [state, setState] = React.useState({ status: 'loading', error: '', data: null })
   const [route, setRoute] = React.useState({ name: 'list' })
   const [draft, setDraft] = React.useState(null)
@@ -94,7 +93,7 @@ export function TeamPresetsSettings({ view }) {
   const reload = async () => {
     setState(s => ({ ...s, status: 'loading', error: '' }))
     try {
-      const data = await loadTeamPresetView(session)
+      const data = await loadTeamPresetView()
       setState({ status: 'ready', error: '', data })
       return data
     } catch (err) {
@@ -103,16 +102,15 @@ export function TeamPresetsSettings({ view }) {
     }
   }
 
-  React.useEffect(() => { void reload() }, [session])
+  React.useEffect(() => { void reload() }, [])
   React.useEffect(() => {
-    if (!session) return
-    void fetchTeamPresetModels(session, '').then(r => {
+    void fetchTeamPresetModels().then(r => {
       if (r && Array.isArray(r.models)) setCatalog(c => ({ ...c, models: r.models }))
     }).catch(() => {})
-    void fetchTeamPresetEfforts(session).then(r => {
+    void fetchTeamPresetEfforts().then(r => {
       if (r && Array.isArray(r.efforts) && r.efforts.length) setCatalog(c => ({ ...c, efforts: r.efforts }))
     }).catch(() => {})
-  }, [session])
+  }, [])
 
   const data = state.data
   const presets = (data && data.teamPresets) || []
@@ -120,7 +118,7 @@ export function TeamPresetsSettings({ view }) {
   const agentPresets = (data && data.agentPresets) || []
   const providers = (data && data.providers) || []
   const revision = data ? data.revision : 0
-  const canEdit = Boolean(data && data.canEdit && session)
+  const canEdit = Boolean(data && data.canEdit)
   const presentBuiltinIds = new Set(presets.filter(p => p.builtin).map(p => p.id))
 
   const run = async (fn, successMsg) => {
@@ -166,7 +164,7 @@ export function TeamPresetsSettings({ view }) {
     const members = (draft.members || []).filter(m => String(m.name || '').trim())
     const payload = { ...draft, members }
     const originalId = route.name === 'new' ? '' : (draft.id || route.presetId || '')
-    const result = await run(() => saveTeamPreset(session, payload, originalId, revision), bi('团队预设已保存。', 'Team preset saved.'))
+    const result = await run(() => saveTeamPreset(payload, originalId, revision), bi('团队预设已保存。', 'Team preset saved.'))
     if (result) {
       await reload()
       setDraft(null)
@@ -187,13 +185,13 @@ export function TeamPresetsSettings({ view }) {
   const removeMember = (index) => setDraft(d => ({ ...d, members: (d.members || []).filter((_, i) => i !== index) }))
 
   const doExport = (preset) => run(async () => {
-    const result = await exportTeamPreset(session, preset.id)
+    const result = await exportTeamPreset(preset.id)
     if (result) setExportState({ name: result.name || preset.name, json: result.json || '' })
     return result
   })
 
   const doDelete = (preset) => run(async () => {
-    const result = await removeTeamPreset(session, preset.id, revision)
+    const result = await removeTeamPreset(preset.id, revision)
     if (result) { await reload(); setNotice(bi('已删除团队预设。', 'Preset deleted.')) }
     return result
   })
@@ -201,13 +199,13 @@ export function TeamPresetsSettings({ view }) {
   const doRestoreSelected = () => run(async () => {
     const id = String(restoreId || '').trim()
     if (!id) return null
-    const result = await restoreTeamPreset(session, id, revision)
+    const result = await restoreTeamPreset(id, revision)
     if (result) { await reload(); setRestoreId(''); setNotice(bi('已恢复内置预设。', 'Builtin preset restored.')) }
     return result
   })
 
   const startImport = (json) => run(async () => {
-    const result = await importPreviewTeamPreset(session, json, '')
+    const result = await importPreviewTeamPreset(json, '')
     if (result && result.preset) {
       setImportState({ json, preview: result.preset, version: result.version, conflicts: result.conflicts || {}, asName: '', mode: 'new' })
     }
@@ -216,7 +214,7 @@ export function TeamPresetsSettings({ view }) {
 
   const confirmImport = async () => {
     if (!importState) return
-    const result = await run(() => importTeamPreset(session, {
+    const result = await run(() => importTeamPreset({
       json: importState.json, mode: importState.mode, asName: importState.asName,
       id: (importState.conflicts && importState.conflicts.id) ? importState.preview.id : '', revision,
     }), bi('团队预设已导入。', 'Preset imported.'))
@@ -226,13 +224,13 @@ export function TeamPresetsSettings({ view }) {
   const addCategory = () => run(async () => {
     const name = String(categoryName || '').trim()
     if (!name) return null
-    const result = await saveTeamCategory(session, { name }, revision)
+    const result = await saveTeamCategory({ name }, revision)
     if (result) { setCategoryName(''); await reload() }
     return result
   })
 
   const dropCategory = (id) => run(async () => {
-    const result = await removeTeamCategory(session, id, revision)
+    const result = await removeTeamCategory(id, revision)
     if (result) await reload()
     return result
   })
@@ -326,7 +324,7 @@ export function TeamPresetsSettings({ view }) {
       errorLine, noticeLine,
       h(AccCard, { open: true, title: bi('团队预设', 'Team presets'), tone: 'cyan', bodyStyle: { padding: '8px 10px 4px' } },
         toolbar,
-        !canEdit && state.status === 'ready' ? h('div', { className: 'dnb-text-3', style: { fontSize: 11.5, paddingBottom: 8, color: 'var(--dnb-text-3)'} }, bi('当前会话未绑定工作区，仅可查看。', 'Read-only: no workspace bound.')) : null,
+        !canEdit && state.status === 'ready' ? h('div', { className: 'dnb-text-3', style: { fontSize: 11.5, paddingBottom: 8, color: 'var(--dnb-text-3)'} }, bi('团队预设仅可查看。', 'Team presets are read-only.')) : null,
         filterBar,
         categoryPanel,
         h('div', null, presetRows),

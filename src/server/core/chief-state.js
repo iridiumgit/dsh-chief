@@ -807,6 +807,13 @@ let cachedState = null
 
 let cachedMtime = 0
 
+// 最近一次成功落盘的序列化结果（按文件路径归属）。内容逐字节相同且文件未被他人改动时跳过写盘。
+// 注意省下的是「临时文件写入 + renameSync 原子替换」这一次 I/O；JSON.stringify 每次保存仍然执行
+// （判据必须基于真实序列化产物）。跳过判据：文件被删除、被其它进程改写（mtime 变化）或本进程
+// 从未写过，都会照常写盘。已知残余风险：外部进程写盘后用 utimes 精确恢复原 mtime，会被误跳过
+// （用户已接受，不加读盘校验）。
+let lastPersisted = { file: '', bytes: '', mtimeMs: -1 }
+
 function applyColdLoadLedgerRecovery(state) {
   if (!state || !state.workspaces || typeof state.workspaces !== 'object') return false
   let changed = false
@@ -866,8 +873,17 @@ export function saveChiefState(state) {
   const file = stateFilePath()
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true })
+    const content = JSON.stringify(normalized, null, 2)
+    if (lastPersisted.file === file && lastPersisted.bytes === content) {
+      let diskMtimeMs = null
+      try { diskMtimeMs = fs.statSync(file).mtimeMs } catch {}
+      if (diskMtimeMs !== null && diskMtimeMs === lastPersisted.mtimeMs) {
+        cachedState = normalized
+        return normalized
+      }
+    }
     const tmp = `${file}.${process.pid}.${threadId}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 6)}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2), 'utf8')
+    fs.writeFileSync(tmp, content, 'utf8')
     let renameErr = null
     for (let attempt = 0; attempt < 8; attempt += 1) {
       try {
@@ -890,6 +906,8 @@ export function saveChiefState(state) {
     } catch {
       cachedMtime = -1
     }
+    // 仅在落盘成功后推进基线；写盘失败走上层 catch，基线保持旧值以便下次照常重写。
+    lastPersisted = { file, bytes: content, mtimeMs: cachedMtime }
     cachedState = normalized
     return normalized
   } catch (err) {

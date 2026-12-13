@@ -7,11 +7,11 @@
  * 禁止依赖：后端 Node 模块、`node:*` 内置库；禁止修改 `src/client/` 后遗漏运行 `npm run build:client`。
  * 公开 API：createClientPlugin (bundle 包装后向 `window.__ModuleLoader__.load({ id: 'dsh-chief' })` 暴露)
  * 持有状态：无 (唯一 `store`、`listeners`、`SESSION_SOURCES`、`runtimeRefs` 位于 ./store.js；禁止跨模块 `export let` 赋值)
- * 副作用：注册 4s 状态轮询与右侧栏自动挂载定时器、绑定全局 pointerdown/Escape 关闭监听。
+ * 副作用：注册 15s 状态轮询（`BOARD_POLL_MS`）与右侧栏自动挂载定时器、绑定全局 pointerdown/Escape 关闭监听。
  * 安全边界：高权限切换 (`chief`) 与 `strategist` 操作审批弹窗强校验后端状态；`abandon/clear` 会话自动重置敏感弹窗态。
  */
 
-import { SIDE_ID, BRAND_NAME } from './constants.js'
+import { SIDE_ID, BRAND_NAME, BOARD_POLL_MS } from './constants.js'
 import { bi } from './i18n.js'
 import { store, patch, subscribe, service, seedRightbarIfEmpty, bridgeOptionalHostPluginFaces, runtimeRefs } from './store.js'
 import { refresh } from './api.js'
@@ -41,7 +41,7 @@ export function createClientPlugin() {
 
       ctx.effect(() => {
         void refresh()
-        const timer = setInterval(() => void refresh(), 4000)
+        const timer = setInterval(() => void refresh(), BOARD_POLL_MS)
         return () => clearInterval(timer)
       }, 'dsh-chief: board poll')
 

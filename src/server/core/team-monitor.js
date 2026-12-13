@@ -14,7 +14,8 @@ function rootInstances(instances) {
   )
 }
 
-export function projectTeamMembers({ state, scope, instances }) {
+export function projectTeamMembers({ state, owner, scope, instances }) {
+  const ownerId = owner || scope
   const byRole = Object.create(null)
   for (const instance of rootInstances(instances)) {
     const sessionId = text(instance.sessionId)
@@ -28,7 +29,7 @@ export function projectTeamMembers({ state, scope, instances }) {
       preset: verified ? text(instance.preset) : '',
     })
   }
-  const roster = resolveTeamRoster(state, scope, { instancesByRole: byRole })
+  const roster = resolveTeamRoster(state, ownerId, { instancesByRole: byRole })
   const roles = new Map(roster.roles.map(role => [role.name, role]))
   // Roles admitted before a formation change and legacy instances remain inspectable.
   for (const id of Object.keys(byRole)) {

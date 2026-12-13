@@ -2,6 +2,7 @@ import { React, h } from '../react-runtime.js'
 import { bi, effortMeta, statusLabel } from '../i18n.js'
 import { act, loadTeamRecords, openTeamPresetSettings, refresh, refreshTeam, updateTeamFormation } from '../api.js'
 import { focusObjectiveInPyramid, runtimeRefs } from '../store.js'
+import { TEAM_POLL_MS } from '../constants.js'
 import { AccCard } from '../components/common.js'
 
 const EMPTY = []
@@ -159,7 +160,7 @@ function TeamRoleCard({ role, selected, presets, onSelect, onOpen }) {
   )
 }
 
-function TeamFormation({ snapshot, session }) {
+function TeamFormation({ snapshot, session, generation }) {
   const formation = snapshot.formation || {}
   const [draft, setDraft] = React.useState(null)
   const [pending, setPending] = React.useState(false)
@@ -173,12 +174,15 @@ function TeamFormation({ snapshot, session }) {
     setPending(true)
     setError('')
     try {
-      const result = await updateTeamFormation(session, { ...next, revision: formation.revision ?? snapshot.revision })
+      const revision = formation.revision ?? snapshot.revision
+      const result = await updateTeamFormation(session, { ...next, revision }, generation)
       if (result) setDraft(null)
     } catch (err) {
-      setError(err.message || bi('编制更新失败。', 'Could not update formation.'))
+      if (generation === runtimeRefs.boundSessionGeneration) {
+        setError(err.message || bi('编制更新失败。', 'Could not update formation.'))
+      }
     } finally {
-      setPending(false)
+      if (generation === runtimeRefs.boundSessionGeneration) setPending(false)
     }
   }
   return h(AccCard, { title: bi('组队模式', 'Team formation'), tone: 'cyan',
@@ -324,7 +328,7 @@ function TeamRecords({ session, role, tasks }) {
   )
 }
 
-function TeamWorkspace({ snapshot, session }) {
+function TeamWorkspace({ snapshot, session, generation }) {
   const [selectedRoleId, setSelectedRoleId] = React.useState('')
   const recordsPane = React.useRef(null)
   const [openError, setOpenError] = React.useState('')
@@ -353,7 +357,7 @@ function TeamWorkspace({ snapshot, session }) {
     }
   }
   return h('div', { className: 'cui-team' },
-    h(TeamFormation, { snapshot, session }),
+    h(TeamFormation, { snapshot, session, generation }),
     h('div', { className: 'cui-team-workspace' },
       h(AccCard, { className: 'cui-team-overview', title: bi('团队总览', 'Team overview'), tone: 'cyan' },
         h('p', { className: 'cui-team-muted' }, bi(
@@ -376,22 +380,23 @@ function TeamWorkspace({ snapshot, session }) {
 
 export function TeamTab({ view }) {
   const session = view.sessionId || ''
+  const generation = runtimeRefs.boundSessionGeneration
   const snapshot = view.teamSnapshot?.sessionId === session ? view.teamSnapshot : null
   React.useEffect(() => {
     if (!session) return
     let active = true
     let timer
     const poll = async () => {
-      await refreshTeam(session)
-      if (active) timer = setTimeout(poll, 4000)
+      await refreshTeam(session, generation)
+      if (active) timer = setTimeout(poll, TEAM_POLL_MS)
     }
     void poll()
     return () => { active = false; clearTimeout(timer) }
-  }, [session])
-  if (snapshot) return h(TeamWorkspace, { key: session, snapshot, session })
+  }, [session, generation])
+  if (snapshot) return h(TeamWorkspace, { key: generation, snapshot, session, generation })
   return h('div', { className: 'cui-team' }, h('div', { className: 'cui-team-box cui-team-row', role: 'status' },
     !session ? bi('打开主会话后可查看团队。', 'Open a main session to see its team.')
       : view.teamSnapshotError ? bi('团队数据加载失败。', 'Could not load team data.') : bi('正在加载团队…', 'Loading team…'),
-    session && view.teamSnapshotError ? h(Button, { onClick: () => void refreshTeam(session) }, bi('重试', 'Retry')) : null,
+    session && view.teamSnapshotError ? h(Button, { onClick: () => void refreshTeam(session, generation) }, bi('重试', 'Retry')) : null,
   ))
 }
