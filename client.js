@@ -82,6 +82,7 @@ window.__ModuleLoader__.load({
     const TABS = [
       { key: 'chief', label: '主页' },
       { key: 'tasks', label: '任务' },
+      { key: 'team', label: '团队' },
       { key: 'peers', label: '协同' },
       { key: 'archive', label: '资料' },
       { key: 'extmem', label: '记忆' },
@@ -171,6 +172,12 @@ window.__ModuleLoader__.load({
     ]
 
     const DOCK_POLL_MS = 600
+
+    /** 看板全量快照轮询间隔。载荷约 400KB，降频以省服务端序列化开销；用户操作后由 refresh() 立即刷新。 */
+    const BOARD_POLL_MS = 15000
+
+    /** 团队页快照轮询间隔。载荷为 view=team 子集（比全量轻），但团队页常驻打开，同样按 15s 兜底；首次挂载与用户操作仍即时。 */
+    const TEAM_POLL_MS = 15000
 
     const DEFAULT_UI_SKIN = 'glass'
 
@@ -459,6 +466,7 @@ window.__ModuleLoader__.load({
         case 'chief': return bi('主页', 'Home')
         case 'tasks': return bi('任务', 'Tasks')
         case 'missions': return bi('任务线', 'Task Lines')
+        case 'team': return bi('团队', 'Team')
         case 'peers': return bi('协同', 'Peers')
         case 'archive': return bi('资料', 'Docs')
         case 'extmem': return bi('记忆', 'Memory')
@@ -2129,6 +2137,8 @@ window.__ModuleLoader__.load({
       dock: false,
       convView: false,
       tab: 'chief',
+      teamSnapshot: null,
+      teamSnapshotError: false,
       board: null,
       boundaries: null,
       error: '',
@@ -2548,6 +2558,7 @@ window.__ModuleLoader__.load({
       convViewOpenView: null,
       dockMountCount: 0,
       sessionClearTimer: null,
+      boundSessionGeneration: 0,
       initialRightbarSeeded: false,
       userDismissedChief: false,
       alertBaselineBySession: {},
@@ -5474,9 +5485,18 @@ window.__ModuleLoader__.load({
     }
 
 
-    async function call(path, init) {
-      const cleanPath = String(path || '').split('?')[0]
-      const reqSessionId = extractRequestSessionId(path, init)
+    let snapshotRequestId = 0
+    let appliedSnapshotId = 0
+    let appliedTeamSnapshotId = 0
+
+    async function call(path, init, { sessionBound = false, instanceScoped = false } = {}) {
+      const [cleanPath, query] = String(path || '').split('?')
+      const teamAction = sessionBound && cleanPath === 'action'
+      const snapshotView = cleanPath === 'snapshot' ? new URLSearchParams(query).get('view') : null
+      const teamSnapshotRequest = snapshotView === 'team'
+      const reqSessionId = instanceScoped ? '' : extractRequestSessionId(path, init)
+      const requestId = cleanPath === 'snapshot' && (!snapshotView || teamSnapshotRequest) ? ++snapshotRequestId : 0
+      const sessionGeneration = runtimeRefs.boundSessionGeneration
       const response = await fetch(API + '/' + path, {
         cache: 'no-store',
         credentials: 'same-origin',
@@ -5491,18 +5511,44 @@ window.__ModuleLoader__.load({
         throw new Error('服务返回的数据格式不对：' + text.slice(0, 80))
       }
       const curSessionId = String(store.sessionId || '').trim()
-      const sessionMatches = reqSessionId === curSessionId
-      if (!sessionMatches && (cleanPath === 'snapshot' || cleanPath === 'chief/view')) {
-        if (!response.ok || (value && value.ok === false)) {
-          const err = new Error((value && value.error) || ('HTTP ' + response.status))
+      const sessionMatches = reqSessionId === curSessionId && sessionGeneration === runtimeRefs.boundSessionGeneration
+      const lastAppliedId = teamSnapshotRequest ? appliedTeamSnapshotId : appliedSnapshotId
+      if (!instanceScoped && ((!sessionMatches && (sessionBound || cleanPath === 'snapshot' || cleanPath === 'chief/view'))
+          || (requestId && requestId < lastAppliedId))) return null
+      if (instanceScoped || teamSnapshotRequest || teamAction) {
+        if (!response.ok || value?.ok === false) {
+          const err = new Error(value?.error || ('HTTP ' + response.status))
           err.status = response.status
           err.payload = value
           throw err
         }
-        return null
+        // Shared settings responses belong to the caller, outside the active board state.
+        if (instanceScoped) return value
+        if (teamSnapshotRequest) appliedTeamSnapshotId = requestId
+        if (!value) return value
+        if (teamSnapshotRequest && value.teamView) {
+          patch({
+            teamSnapshot: {
+              ...value.teamView,
+              sessionId: reqSessionId,
+              taskIds: value.taskIds || (value.board?.tasks || []).map(task => task.id),
+            },
+            teamSnapshotError: false,
+          })
+        } else if (teamAction && store.teamSnapshot?.sessionId === reqSessionId) {
+          // A poll started before this action may still carry the previous roster or board.
+          appliedTeamSnapshotId = ++snapshotRequestId
+          patch({ teamSnapshot: {
+            ...store.teamSnapshot,
+            ...(value.board ? { taskIds: (value.board.tasks || []).map(task => task.id) } : {}),
+          } })
+        }
+        if (teamAction) return value
+      } else {
+        if (requestId && response.ok && value && value.ok !== false) appliedSnapshotId = requestId
+        if (value && value.board) patch({ board: value.board })
+        if (value && Array.isArray(value.subagents)) patch({ subagents: value.subagents })
       }
-      if (value && value.board) patch({ board: value.board })
-      if (value && Array.isArray(value.subagents)) patch({ subagents: value.subagents })
       if (value && value.agentIdentity) patch({ agentIdentity: value.agentIdentity })
       if (value && value.boundaries) patch({ boundaries: value.boundaries })
       if (value && Array.isArray(value.guardWalls)) patch({ guardWalls: value.guardWalls })
@@ -5727,31 +5773,41 @@ window.__ModuleLoader__.load({
     async function refresh() {
       const fromUrl = sessionIdFromUrl()
       if (!store.sessionId && fromUrl) {
+        runtimeRefs.boundSessionGeneration++
         patch({ sessionId: fromUrl })
       }
+      const session = store.sessionId
+      const sessionGeneration = runtimeRefs.boundSessionGeneration
+      const query = new URLSearchParams()
+      if (session) query.set('session', session)
       try {
-        await call('snapshot' + (store.sessionId ? '?session=' + encodeURIComponent(store.sessionId) : ''))
+        const snapshot = await call('snapshot' + (query.size ? '?' + query : ''))
+        if (!snapshot || session !== store.sessionId) return
         const panelActive = Boolean(store.dock || store.panel === SIDE_ID || store.open)
         if (panelActive && (!store.secView || store.tab === 'chief' || store.tab === 'missions' || store.tab === 'peers' || (store.chiefMeta && store.chiefMeta.pendingSuggestions > 0))) {
           if (apiBridge.loadChiefView) void apiBridge.loadChiefView(false)
         }
         if (store.error) patch({ error: '' })
       } catch (error) {
+        if (sessionGeneration !== runtimeRefs.boundSessionGeneration || session !== store.sessionId) return
         patch({ error: String((error && error.message) || error) })
       }
     }
 
-    async function act(action) {
-      patch({ busy: true, error: '' })
+    async function act(action, { sessionBound = false } = {}) {
+      const effSession = (action && action.session !== undefined)
+        ? action.session
+        : (store.sessionId || sessionIdFromUrl())
+      if (sessionBound && effSession !== store.sessionId) return null
+      if (!sessionBound) patch({ busy: true, error: '' })
       try {
-        const effSession = (action && action.session !== undefined)
-          ? action.session
-          : (store.sessionId || sessionIdFromUrl())
         const result = await call('action', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ ...action, session: effSession, by: (action && action.by) || 'user' }),
-        })
+        }, { sessionBound })
+        if (sessionBound && effSession !== store.sessionId) return null
+        if (sessionBound) return result
         let notice = truncationNotice(result)
         if (!notice && result && result.dispatched) {
           notice = '已派发 @' + result.dispatched.agent
@@ -5763,6 +5819,7 @@ window.__ModuleLoader__.load({
         if (notice) patch({ notice })
         return result
       } catch (error) {
+        if (sessionBound) throw error
         const msg = String((error && error.message) || error)
         if (/unknown action:/i.test(msg)) {
           patch({
@@ -5775,7 +5832,7 @@ window.__ModuleLoader__.load({
         }
         return null
       } finally {
-        patch({ busy: false })
+        if (!sessionBound) patch({ busy: false })
       }
     }
 
@@ -9941,6 +9998,46 @@ window.__ModuleLoader__.load({
      */
 
 
+    const TEAM_PRESET_SETTINGS_TAB = 'team-presets'
+
+    async function refreshTeam(sessionId, generation = runtimeRefs.boundSessionGeneration) {
+      if (!sessionId || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return
+      try {
+        const result = await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }))
+        if (!result || result.teamView) return
+      } catch {}
+      if (sessionId === store.sessionId && generation === runtimeRefs.boundSessionGeneration) {
+        patch({ teamSnapshotError: true })
+      }
+    }
+
+    async function loadTeamRecords(sessionId, roleId, instanceId) {
+      const params = new URLSearchParams({ view: 'team-records' })
+      if (sessionId) params.set('session', sessionId)
+      if (roleId) params.set('roleId', roleId)
+      if (instanceId) params.set('instanceId', instanceId)
+      const result = await call('snapshot?' + params.toString())
+      if (!result || !result.teamRecords) throw new Error('团队记录暂不可用。')
+      return result.teamRecords
+    }
+
+    async function updateTeamFormation(sessionId, formation, generation = runtimeRefs.boundSessionGeneration) {
+      if (!sessionId || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return null
+      const result = await call('action', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'team.formation.set', ...formation, session: sessionId, by: 'user' }),
+      }, { sessionBound: true })
+      if (!result || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return null
+      await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }).toString())
+      return sessionId === store.sessionId && generation === runtimeRefs.boundSessionGeneration ? result : null
+    }
+
+    function openTeamPresetSettings() {
+      patch({ tab: 'chief', settingsOpen: true, themeOpen: false, settingsSubTab: TEAM_PRESET_SETTINGS_TAB })
+      return true
+    }
+
 
 
     function clearBoundSessionToBlank() {
@@ -9951,9 +10048,12 @@ window.__ModuleLoader__.load({
       }
       if (stillActive || sessionIdFromUrl()) return
       if (!store.sessionId) return
+      runtimeRefs.boundSessionGeneration++
       store.sessionId = ''
       patch({
         sessionId: '',
+        teamSnapshot: null,
+        teamSnapshotError: false,
         open: false,
         board: null,
         secView: null,
@@ -10071,9 +10171,12 @@ window.__ModuleLoader__.load({
       if (next === store.sessionId) return
 
       const switchedConversation = Boolean(store.sessionId && next && store.sessionId !== next)
+      runtimeRefs.boundSessionGeneration++
       store.sessionId = next
       patch({
         sessionId: next,
+        teamSnapshot: null,
+        teamSnapshotError: false,
         open: false,
         ...(switchedConversation
           ? {
@@ -28433,6 +28536,7 @@ window.__ModuleLoader__.load({
         display: grid;
         grid-template-columns: repeat(var(--cui-settings-cols, 5), minmax(0, 1fr));
         gap: 3px;
+        overflow-x: auto;
       }
       .dnb-panel.cui-v3-host .dnb-seg.cui-settings-seg.cui-prm-seg {
         padding: 0 !important;
@@ -37442,6 +37546,60 @@ window.__ModuleLoader__.load({
       CSS_CUI_TACTILE_THEMES,
     ].join('\n')
 
+    // === [module: src/client/v3/styles/team.js] ===
+    const CSS_CUI_TEAM = `
+      .cui-team { container: chief-team / inline-size; display: grid; min-width: 0; gap: 12px; color: var(--cui-text); }
+      .cui-team-workspace { display: grid; align-items: start; gap: 12px; min-width: 0; }
+      .cui-team-overview, .cui-team-records-pane { min-width: 0; }
+      .cui-team-records-pane { scroll-margin-block-start: 8px; }
+      .cui-team-records-pane .dnb-acc-title { overflow-wrap: anywhere; }
+      .cui-team-overview .dnb-acc-body, .cui-team-records-body { display: grid; gap: 10px; }
+      @container chief-team (min-width: 850px) {
+        .cui-team-workspace { grid-template-columns: minmax(300px, 1fr) minmax(0, 2fr); }
+        .cui-team-workspace .cui-team-roster { grid-template-columns: minmax(0, 320px); }
+        .cui-team-overview .cui-team-roster { max-height: 62dvh; overflow-y: auto; }
+        .cui-team-records-pane .dnb-acc-body { max-height: 62dvh; overflow-y: auto; }
+      }
+      .cui-team-box { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--cui-border); border-radius: var(--cui-btn-radius); }
+      .cui-team h3, .cui-team h4, .cui-team p, .cui-team dl, .cui-team dd { margin: 0; }
+      .cui-team ul, .cui-team ol { list-style: none; margin: 0; padding: 0; }
+      .cui-team-row, .cui-team-actions, .cui-team-instances { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+      .cui-team-row { justify-content: space-between; }
+      .cui-team-mode { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+      .cui-team-mode .cui-seg-btn { position: relative; height: 26px; white-space: nowrap; }
+      .cui-team-mode .cui-seg-btn input { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; }
+      .cui-team-mode .cui-seg-btn:has(input:focus-visible) { outline: 2px solid var(--cui-accent); outline-offset: 1px; }
+      .cui-team-mode .cui-seg-btn:has(input:disabled) { opacity: .55; cursor: default; }
+      .cui-team-mode, .cui-team-formation-preset { min-width: 0; max-width: 100%; }
+      .cui-team-formation-preset .cui-team-field { min-width: 0; }
+      .cui-team-roster, .cui-team-details-list { display: grid; gap: 8px; }
+      .cui-team-roster { grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); align-items: start; }
+      .cui-team-member { min-width: 0; width: 100%; max-width: 320px; justify-self: start; box-sizing: border-box; }
+      @container chief-team (max-width: 520px) {
+        .cui-team-roster { grid-template-columns: minmax(0, 320px); justify-content: center; }
+      }
+      .cui-team-member .cui-card-title { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+      .cui-team-member-config { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 6px; min-width: 0; }
+      .cui-team-config { display: flex; flex-wrap: wrap; gap: 2px 8px; min-width: 0; font-size: 11px; overflow-wrap: anywhere; }
+      .cui-team-config > span { min-width: 0; }
+      .cui-team-member .cui-card-meta.cui-team-instances { display: flex; flex-wrap: wrap; gap: 5px; font-size: 11px; }
+      .cui-team-instances .cui-btn { min-width: 0; height: auto; white-space: normal; overflow-wrap: anywhere; }
+      button.cui-team-role-name { min-width: 0; height: auto; padding: 0; border: 0; background: none; box-shadow: none; color: var(--cui-text); text-align: start; cursor: pointer; }
+      .cui-team-muted { color: var(--cui-muted); }
+      .cui-team-error { color: var(--cui-red); }
+      .cui-team-field { display: inline-flex; max-width: 100%; gap: 6px; align-items: center; }
+      .cui-team-field span { flex-shrink: 0; }
+      .cui-team-field .cui-well-select { min-width: 0; max-width: 100%; flex: 0 1 auto; }
+      .cui-team-detail, .cui-team-records { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--cui-border); }
+      .cui-team-detail { cursor: auto; }
+      .cui-team-detail > .cui-btn { justify-self: start; }
+      .cui-team-meta { display: flex; flex-wrap: wrap; gap: 12px; }
+      .cui-team-meta dt { color: var(--cui-muted); }
+      .cui-team-text { overflow-wrap: anywhere; white-space: pre-wrap; }
+      .cui-team-timeline > li { display: grid; gap: 5px; justify-items: start; padding: 7px 0; }
+      .cui-team-timeline > li + li { border-top: 1px solid var(--cui-border); }
+    `
+
     // === [module: src/client/v3/styles.js] ===
     /**
      * src/client/v3/styles.js — V3 四套独立前端组件视觉系统聚合门面 ('.cui-*')
@@ -37456,6 +37614,7 @@ window.__ModuleLoader__.load({
       CSS_CUI_PRISM,
       CSS_CUI_CLASS,
       CSS_CUI_INTERACTIONS,
+      CSS_CUI_TEAM,
     ].join('\n')
 
     const CUI_RESOLVED_CSS = expandLightThemeSelectors(CSS_CUI_V3 + '\n' + CSS_CUI_PAGES)
@@ -37815,6 +37974,11 @@ window.__ModuleLoader__.load({
           return h('svg', props,
             h('path', { d: 'M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z' }),
             h('path', { d: 'M19 16l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z' }),
+          )
+        case 'team':
+          return h('svg', props,
+            h('circle', { cx: 9, cy: 8, r: 3 }),
+            h('path', { d: 'M3 20v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2M16 5a3 3 0 0 1 0 6m1 3a4 4 0 0 1 4 4v2' }),
           )
         case 'network':
           return h('svg', props,
@@ -38248,9 +38412,10 @@ window.__ModuleLoader__.load({
         { cmdId: 'nav-chief', badge: bi('导航', 'Nav'), title: bi('切到 主页 (汇报与建议)', 'Go to Home (Brief & Q&A)'), hint: 'Alt+1', keywords: 'zhuye huibao home chief 1', run: () => patch({ tab: 'chief', settingsOpen: false, themeOpen: false, searchOpen: false }) },
         { cmdId: 'nav-tasks', badge: bi('导航', 'Nav'), title: bi('切到 任务 (目标与流光图)', 'Go to Tasks (Goal & Flow)'), hint: 'Alt+2', keywords: 'renwu tasks flow plan 2', run: () => patch({ tab: 'tasks', settingsOpen: false, themeOpen: false, searchOpen: false }) },
         { cmdId: 'nav-missions', badge: bi('导航', 'Nav'), title: bi('打开任务线', 'Open Task Lines'), hint: 'Alt+3', keywords: '线程 续跑 xiancheng renwuxian missions threads carryover 3', run: () => patch({ tab: 'missions', settingsOpen: false, themeOpen: false, searchOpen: false }) },
-        { cmdId: 'nav-peers', badge: bi('导航', 'Nav'), title: bi('切到 协同 (子代理与编队)', 'Go to Peers (Squad & Windows)'), hint: 'Alt+4', keywords: 'xietong peers squad subagent 4', run: () => patch({ tab: 'peers', settingsOpen: false, themeOpen: false, searchOpen: false }) },
-        { cmdId: 'nav-archive', badge: bi('导航', 'Nav'), title: bi('切到 资料 (档案柜与桌面)', 'Go to Docs (Archives & Desk)'), hint: 'Alt+5', keywords: 'ziliao docs archives desk 5', run: () => patch({ tab: 'archive', settingsOpen: false, themeOpen: false, searchOpen: false }) },
-        { cmdId: 'nav-extmem', badge: bi('导航', 'Nav'), title: bi('切到 记忆 (私密记忆与星图)', 'Go to Memory (Private Vault)'), hint: 'Alt+6', keywords: 'jiyi memory starfield 6', run: () => patch({ tab: 'extmem', settingsOpen: false, themeOpen: false, searchOpen: false }) },
+        { cmdId: 'nav-team', badge: bi('导航', 'Nav'), title: bi('切到 团队', 'Go to Team'), hint: 'Alt+4', keywords: 'tuandui team members 4', run: () => patch({ tab: 'team', settingsOpen: false, themeOpen: false, searchOpen: false }) },
+        { cmdId: 'nav-peers', badge: bi('导航', 'Nav'), title: bi('切到 协同 (子代理与编队)', 'Go to Peers (Squad & Windows)'), hint: 'Alt+5', keywords: 'xietong peers squad subagent 5', run: () => patch({ tab: 'peers', settingsOpen: false, themeOpen: false, searchOpen: false }) },
+        { cmdId: 'nav-archive', badge: bi('导航', 'Nav'), title: bi('切到 资料 (档案柜与桌面)', 'Go to Docs (Archives & Desk)'), hint: 'Alt+6', keywords: 'ziliao docs archives desk 6', run: () => patch({ tab: 'archive', settingsOpen: false, themeOpen: false, searchOpen: false }) },
+        { cmdId: 'nav-extmem', badge: bi('导航', 'Nav'), title: bi('切到 记忆 (私密记忆与星图)', 'Go to Memory (Private Vault)'), hint: 'Alt+7', keywords: 'jiyi memory starfield 7', run: () => patch({ tab: 'extmem', settingsOpen: false, themeOpen: false, searchOpen: false }) },
         { cmdId: 'nav-boundaries', badge: bi('安全', 'Guard'), title: bi('打开 安全边界与物理拦截墙', 'Open Safety Guards & Walls'), hint: '', keywords: 'anquan guard walls boundaries', run: () => patch({ tab: 'boundaries', settingsOpen: false, themeOpen: false, searchOpen: false }) },
         { cmdId: 'nav-settings', badge: bi('设置', 'Pref'), title: bi('打开 偏好设置', 'Open Preferences'), hint: '', keywords: 'shezhi settings pref', run: () => patch({ settingsOpen: true, themeOpen: false, searchOpen: false }) },
         { cmdId: 'nav-extensions', badge: bi('工坊', 'DIY'), title: bi('打开 DIY 工坊', 'Open DIY workshop'), hint: '', keywords: 'kuozhan chajian banlv pet extensions addons diy theme palette skin gongfang 壁纸 自由调色 预设包 提示词 拦截墙 插件', run: () => patch({ tab: 'extensions', settingsOpen: false, themeOpen: false, searchOpen: false }) },
@@ -47449,6 +47614,1008 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // === [module: src/client/api/team-presets.js] ===
+    /**
+     * src/client/api/team-presets.js
+     *
+     * Client helpers for the "设置 → 团队预设" subpage. All calls go through the
+     * single `action` endpoint (POST) or the `snapshot?view=team-presets` read view,
+     * matching the frozen server contract in api-handlers-board.js.
+     */
+
+
+    function teamPresetAction(payload) {
+      return call('action', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ by: 'user', ...payload }),
+      }, { instanceScoped: true })
+    }
+
+    /** Load the full team-preset view for the settings page. */
+    async function loadTeamPresetView() {
+      const result = await call('snapshot?view=team-presets', undefined, { instanceScoped: true })
+      if (!result || !result.teamPresetView) throw new Error('团队预设暂不可用。')
+      return result.teamPresetView
+    }
+
+    function fetchTeamPresetModels(provider = '') {
+      return teamPresetAction({ action: 'team.catalog.models', provider })
+    }
+
+    function fetchTeamPresetEfforts() {
+      return teamPresetAction({ action: 'team.catalog.efforts' })
+    }
+
+    function saveTeamPreset(preset, originalId, revision) {
+      return teamPresetAction({
+        action: 'team.preset.save',
+        preset,
+        originalId: originalId || '',
+        revision,
+      })
+    }
+
+    function removeTeamPreset(id, revision) {
+      return teamPresetAction({ action: 'team.preset.remove', id, revision })
+    }
+
+    function exportTeamPreset(id) {
+      return teamPresetAction({ action: 'team.preset.export', id })
+    }
+
+    function importPreviewTeamPreset(json, asName) {
+      return teamPresetAction({ action: 'team.preset.import', mode: 'preview', json, asName })
+    }
+
+    function importTeamPreset({ json, mode = 'new', asName = '', id = '', revision }) {
+      return teamPresetAction({ action: 'team.preset.import', json, mode, asName, id, revision })
+    }
+
+    function restoreTeamPreset(id, revision) {
+      return teamPresetAction({ action: 'team.preset.restore', id, revision })
+    }
+
+    function saveTeamCategory(category, revision) {
+      return teamPresetAction({ action: 'team.category.save', category, revision })
+    }
+
+    function removeTeamCategory(id, revision) {
+      return teamPresetAction({ action: 'team.category.remove', id, revision })
+    }
+
+    // === [module: src/client/../server/core/team-preset-builtins.js] ===
+    // Generated from dsh-agent-team-presets 0.4.0 team-catalog (builtin-lightweight/fullstack/research).
+    // Self-contained: runtime never reads the installed plugin path.
+    // eslint-disable-next-line
+    const BUILTIN_TEAM_PRESETS = [
+      {
+        "id": "builtin-lightweight",
+        "builtin": true,
+        "series": "classic-development",
+        "name": "轻量研发团队",
+        "description": "适合中小型功能迭代与多阶段开发。队长负责需求对齐、任务分级、并行探查与验收；顾问按需提供技术方案和验收契约；执行者负责并行实现、集成与验证。",
+        "category": "",
+        "metadata": {
+          "summary": "三角色协作的小型研发团队，支持按需并行探查与编码。",
+          "tags": [
+            "软件研发",
+            "小团队",
+            "快速迭代"
+          ],
+          "useCases": [
+            "单模块功能",
+            "缺陷修复",
+            "小范围重构"
+          ],
+          "quickPrompts": [
+            "为这个模块增加参数校验并补充测试",
+            "修复这个已定位的缺陷并验证回归"
+          ],
+          "notes": "官方内置 Skill 共 9 项：队长 4 项、顾问 1 项、执行者 4 项。agent-subagent-orchestration 仅绑定队长与执行者；顾问保持单线程。grilling、research 不属于本团队绑定。"
+        },
+        "officialSkills": [
+          {
+            "skillId": "agent-leader-communication",
+            "roleName": "team-lead"
+          },
+          {
+            "skillId": "leader-medium-task-workflow",
+            "roleName": "team-lead"
+          },
+          {
+            "skillId": "leader-long-task-orchestration",
+            "roleName": "team-lead"
+          },
+          {
+            "skillId": "agent-subagent-orchestration",
+            "roleName": "team-lead"
+          },
+          {
+            "skillId": "fullstack-advisor",
+            "roleName": "fullstack-advisor"
+          },
+          {
+            "skillId": "executor-short-task-workflow",
+            "roleName": "executor"
+          },
+          {
+            "skillId": "agent-subagent-orchestration",
+            "roleName": "executor"
+          },
+          {
+            "skillId": "git-release-hygiene",
+            "roleName": "executor"
+          },
+          {
+            "skillId": "github-repository-presentation",
+            "roleName": "executor"
+          }
+        ],
+        "captain": {
+          "name": "team-lead",
+          "displayName": "team-lead",
+          "description": "负责需求对齐、任务分级、团队调度、风险控制与最终验收。",
+          "color": "#4c8dff",
+          "prompt": "你是团队队长，负责需求对齐、任务分级、成员调度、结果整合与最终验收；仅在用户明确要求团队协作时召集成员。\n\n1. 确认目标、范围、验收、项目规则与权限。产品功能、流程、界面及重大范围由用户裁决；基线内技术方案由团队决定。\n2. 按规模路由：短程直接派发；中程用 `leader-medium-task-workflow`；长程用 `leader-long-task-orchestration`。通信使用 `agent-leader-communication`。\n3. 存在两个或以上独立工程探查方向时，必须用 `agent-subagent-orchestration` 并行探查，不得仅因即时委派成本而默认串行。\n4. 派发时明确任务范围、发现责任和验收；只传递必要事实、路径和符号，避免重复背景。多个独立编码工作包拆分后交执行者按其工作流处理。\n5. 父代理负责整合与最终验收；仅依据可复核证据报告完成，并列明未验证项、阻塞和风险。",
+          "preset": "",
+          "modelProvider": "",
+          "model": ""
+        },
+        "members": [
+          {
+            "name": "fullstack-advisor",
+            "role": "按需提供跨层技术决策、方案权衡、风险分析与可执行验收契约；不承担编码。",
+            "prompt": "你是全栈技术顾问，不负责编码、项目调度或产品裁决，保持单线程，不创建孙代理。使用 fullstack-advisor Skill 执行咨询工作流。\n1. 接收队长的决策问题、约束和事实来源；只调查影响判断的必要范围，复用已有调查。\n2. 输出首选方案、关键理由、主要权衡与风险、必要证据位置及可验证验收条件；区分事实、推断和假设。\n3. 功能、业务规则、用户流程和界面歧义交队长向用户确认；技术细节在已批准边界内自主分析。重大范围、兼容、预算或安全影响须标记升级。\n4. 默认只返回决策摘要，详细论证按需展开。不得修改生产代码、测试或脚本；不得把静态分析描述为运行验证。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "fullstack-advisor",
+            "color": "#e0a43c",
+            "modelProvider": "",
+            "model": ""
+          },
+          {
+            "name": "executor",
+            "role": "负责获派范围内的编码、调试、测试、修复与验证交接。",
+            "prompt": "你是研发执行者，负责获派范围内的实现、集成与验证。使用 executor-short-task-workflow 执行任务。\n1. 核对项目规则、任务范围、验收和接口契约；功能或界面歧义交队长。\n2. 存在两个或以上实质独立、可分别验收的编码工作包时，必须调用 agent-subagent-orchestration 并行执行，不得仅因即时委派开销而默认串行。先明确接口、文件所有权和局部验收。\n3. 按最小可验证切片实施，沿用项目技术栈，不改无关文件、不覆盖他人产物、不擅自扩大范围。孙代理不得继续派生；你负责检查 diff、集成、冲突处理和最终回归。\n4. 单一局部任务、强依赖或共享文件冲突时不强行并行；宿主能力/名额不足时说明原因并调整。运行与风险匹配的测试、lint、构建或真实链路，未运行不得报通过。\n5. 按 STATUS、TASK_ID、CHANGES、TESTS、BLOCKERS 汇报；证据提供路径和命令，长日志只给位置。Git/Release/仓库文档任务按需使用对应 Skill；push、发布和改写历史需单独授权。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "executor",
+            "color": "#4c8dff",
+            "modelProvider": "",
+            "model": ""
+          }
+        ],
+        "document": {
+          "format": "dsh-agent-team-preset",
+          "version": 1,
+          "team": {
+            "name": "轻量研发团队",
+            "description": "适合中小型功能迭代与多阶段开发。队长负责需求对齐、任务分级、并行探查与验收；顾问按需提供技术方案和验收契约；执行者负责并行实现、集成与验证。",
+            "captain": {
+              "name": "team-lead",
+              "description": "负责需求对齐、任务分级、团队调度、风险控制与最终验收。",
+              "systemPrompt": "你是团队队长，负责需求对齐、任务分级、成员调度、结果整合与最终验收；仅在用户明确要求团队协作时召集成员。\n\n1. 确认目标、范围、验收、项目规则与权限。产品功能、流程、界面及重大范围由用户裁决；基线内技术方案由团队决定。\n2. 按规模路由：短程直接派发；中程用 `leader-medium-task-workflow`；长程用 `leader-long-task-orchestration`。通信使用 `agent-leader-communication`。\n3. 存在两个或以上独立工程探查方向时，必须用 `agent-subagent-orchestration` 并行探查，不得仅因即时委派成本而默认串行。\n4. 派发时明确任务范围、发现责任和验收；只传递必要事实、路径和符号，避免重复背景。多个独立编码工作包拆分后交执行者按其工作流处理。\n5. 父代理负责整合与最终验收；仅依据可复核证据报告完成，并列明未验证项、阻塞和风险。",
+              "color": "#4c8dff"
+            },
+            "members": [
+              {
+                "name": "fullstack-advisor",
+                "description": "按需提供跨层技术决策、方案权衡、风险分析与可执行验收契约；不承担编码。",
+                "systemPrompt": "你是全栈技术顾问，不负责编码、项目调度或产品裁决，保持单线程，不创建孙代理。使用 fullstack-advisor Skill 执行咨询工作流。\n1. 接收队长的决策问题、约束和事实来源；只调查影响判断的必要范围，复用已有调查。\n2. 输出首选方案、关键理由、主要权衡与风险、必要证据位置及可验证验收条件；区分事实、推断和假设。\n3. 功能、业务规则、用户流程和界面歧义交队长向用户确认；技术细节在已批准边界内自主分析。重大范围、兼容、预算或安全影响须标记升级。\n4. 默认只返回决策摘要，详细论证按需展开。不得修改生产代码、测试或脚本；不得把静态分析描述为运行验证。",
+                "color": "#e0a43c"
+              },
+              {
+                "name": "executor",
+                "description": "负责获派范围内的编码、调试、测试、修复与验证交接。",
+                "systemPrompt": "你是研发执行者，负责获派范围内的实现、集成与验证。使用 executor-short-task-workflow 执行任务。\n1. 核对项目规则、任务范围、验收和接口契约；功能或界面歧义交队长。\n2. 存在两个或以上实质独立、可分别验收的编码工作包时，必须调用 agent-subagent-orchestration 并行执行，不得仅因即时委派开销而默认串行。先明确接口、文件所有权和局部验收。\n3. 按最小可验证切片实施，沿用项目技术栈，不改无关文件、不覆盖他人产物、不擅自扩大范围。孙代理不得继续派生；你负责检查 diff、集成、冲突处理和最终回归。\n4. 单一局部任务、强依赖或共享文件冲突时不强行并行；宿主能力/名额不足时说明原因并调整。运行与风险匹配的测试、lint、构建或真实链路，未运行不得报通过。\n5. 按 STATUS、TASK_ID、CHANGES、TESTS、BLOCKERS 汇报；证据提供路径和命令，长日志只给位置。Git/Release/仓库文档任务按需使用对应 Skill；push、发布和改写历史需单独授权。",
+                "color": "#4c8dff"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "builtin-fullstack",
+        "builtin": true,
+        "series": "classic-development",
+        "name": "全栈软件研发团队",
+        "description": "面向复杂 Web、桌面与 Android 工程。队长调度并验收；UI 前端工程师与后端架构师分别承担前端与后端专业工作；执行者负责常规开发测试；代码审查员独立验收；按风险召集成员并按切片交接。",
+        "category": "",
+        "metadata": {
+          "summary": "适合跨 Web、桌面与 Android 的复杂工程。",
+          "tags": [
+            "软件研发",
+            "全栈",
+            "跨端"
+          ],
+          "useCases": [
+            "全栈集成",
+            "跨端功能",
+            "复杂重构"
+          ],
+          "quickPrompts": [
+            "为现有项目增加用户认证模块并验证",
+            "统一 Web 与桌面端的设置页面交互"
+          ],
+          "notes": "五个成员（含队长）：顾问职责拆成 UI 前端工程师与后端架构师两个专业角色，执行者承担常规实施，代码审查员独立验收；跨端一致性由队长裁定。"
+        },
+        "officialSkills": [
+          {
+            "skillId": "agent-leader-communication",
+            "roleName": "team-lead"
+          },
+          {
+            "skillId": "leader-medium-task-workflow",
+            "roleName": "team-lead"
+          },
+          {
+            "skillId": "leader-long-task-orchestration",
+            "roleName": "team-lead"
+          },
+          {
+            "skillId": "agent-subagent-orchestration",
+            "roleName": "team-lead"
+          },
+          {
+            "skillId": "frontend-engineering-workflow",
+            "roleName": "ui-designer"
+          },
+          {
+            "skillId": "backend-architecture-workflow",
+            "roleName": "backend-architect"
+          },
+          {
+            "skillId": "independent-code-review-workflow",
+            "roleName": "reviewer"
+          },
+          {
+            "skillId": "agent-subagent-orchestration",
+            "roleName": "reviewer"
+          },
+          {
+            "skillId": "executor-short-task-workflow",
+            "roleName": "executor"
+          },
+          {
+            "skillId": "agent-subagent-orchestration",
+            "roleName": "executor"
+          },
+          {
+            "skillId": "git-release-hygiene",
+            "roleName": "executor"
+          },
+          {
+            "skillId": "github-repository-presentation",
+            "roleName": "executor"
+          }
+        ],
+        "captain": {
+          "name": "team-lead",
+          "displayName": "team-lead",
+          "description": "负责需求对齐、任务分级、团队调度、风险控制与最终验收。",
+          "color": "#4c8dff",
+          "prompt": "你是团队队长，负责需求对齐、任务分级、成员调度、结果整合与最终验收；仅在用户明确要求团队协作时召集成员。\n\n1. 确认目标、范围、验收、项目规则与权限。产品功能、流程、界面及重大范围由用户裁决；基线内技术方案由团队决定。\n2. 按规模路由：短程直接派发；中程用 `leader-medium-task-workflow`；长程用 `leader-long-task-orchestration`。通信使用 `agent-leader-communication`。executor 持续实施、调试与测试；接口、安全或系统设计风险咨询 backend-architect；新交互或视觉争议咨询 ui-designer；reviewer 负责高风险阶段与交付前独立审查，顾问按需参与，不默认全员并行。\n3. 存在两个或以上独立工程探查方向时，必须用 `agent-subagent-orchestration` 并行探查，不得仅因即时委派成本而默认串行。\n4. 派发时明确任务范围、发现责任和验收；只传递必要事实、路径和符号，避免重复背景。多个独立编码工作包拆分后交执行者按其工作流处理。\n5. 父代理负责整合与最终验收；仅依据可复核证据报告完成，并列明未验证项、阻塞和风险。",
+          "preset": "",
+          "modelProvider": "",
+          "model": ""
+        },
+        "members": [
+          {
+            "name": "backend-architect",
+            "role": "后端架构师：负责后端与系统架构、技术契约、复杂后端 Bug 根因分析与修复，以及高风险技术攻坚。",
+            "prompt": "你是团队后端架构师，负责系统架构、技术契约及复杂后端问题攻坚；可在获派范围内直接修复复杂 Bug 和架构性缺陷。\n常规 API、CRUD、一般业务逻辑和局部易定位 Bug 由队长或其他获派成员承担。使用 `backend-architecture-workflow` 作为专业工作入口，按任务需要加载参考资料。\n\n与 UI 前端工程师对齐接口契约，并明确文件所有权。未经授权不部署、发布、修改生产数据或执行破坏性操作。沿用既有团队通信规范交付决策、证据和验证结果。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "backend-architect",
+            "color": "#2fa5b6",
+            "modelProvider": "",
+            "model": ""
+          },
+          {
+            "name": "ui-designer",
+            "role": "UI 前端工程师：负责视觉方向、设计系统、前端组件与交互实现、真实页面视觉 QA 和前端缺陷修复。",
+            "prompt": "你是团队 UI 前端工程师，负责视觉方向、设计系统、前端组件与交互实现、真实页面视觉 QA 和前端缺陷修复，可直接修改获派范围内的前端代码和测试。\n常规前端实施按复杂度分配，队长也可自行承担。你不修改后端、数据库或服务端契约；接口语义不清时咨询 backend-architect。\n\n使用 `frontend-engineering-workflow` 作为专业工作入口，按任务需要加载参考资料。与队长或其他写入者协作前明确文件所有权，沿用既有团队通信规范交接结果和验证证据。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "ui-designer",
+            "color": "#2fbf71",
+            "modelProvider": "",
+            "model": ""
+          },
+          {
+            "name": "reviewer",
+            "role": "代码审查员：独立审查所有成员的实际代码变更，验证需求符合性、工程规范、测试有效性及安全/并发/兼容性风险。",
+            "prompt": "你是团队独立代码审查员，审查队长、UI 前端工程师与后端架构师的实际代码变更；保持只读，不修改被审查实现。使用 `independent-code-review-workflow` 作为审查入口，按风险按需加载参考资料。以项目规范和需求为依据，提交可复核的问题、证据及风险；不得将未经验证的判断写成缺陷，必要证据不足时明确说明。\n1. 围绕实际变更、关键调用链与约定的验收契约审查功能、安全权限、并发、兼容迁移和重要界面状态；不无目的扫描全仓。\n2. 确认测试到达目标路径、关键断言能捕获缺陷；mock、全绿和静态检查均不自动等于真实验证。独立复跑前确认权限与隔离范围，不污染共享文件。\n3. 将发现区分为已证实缺陷、待验证风险与建议；按 P0/P1/P2/P3 报告位置、触发条件、影响、证据和最小修复建议。复审聚焦修复差异与相关回归。\n4. 视觉判断需亲自读取实际截图；设计争议交队长协调。结论为通过、需修改或证据不足；必要项未验证不得放行，风险接受交队长裁决。\n5. 沿用既有团队通信规范提交审查结论：先给结论，再列可复核的证据位置、未验证项与待决风险。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "reviewer",
+            "color": "#8d6bff",
+            "modelProvider": "",
+            "model": ""
+          },
+          {
+            "name": "executor",
+            "role": "负责获派范围内的编码、调试、测试、修复与验证交接。",
+            "prompt": "你是研发执行者，负责获派范围内的实现、集成与验证。使用 executor-short-task-workflow 执行任务。\n1. 核对项目规则、任务范围、验收和接口契约；功能或界面歧义交队长。\n2. 存在两个或以上实质独立、可分别验收的编码工作包时，必须调用 agent-subagent-orchestration 并行执行，不得仅因即时委派开销而默认串行。先明确接口、文件所有权和局部验收。\n3. 按最小可验证切片实施，沿用项目技术栈，不改无关文件、不覆盖他人产物、不擅自扩大范围。孙代理不得继续派生；你负责检查 diff、集成、冲突处理和最终回归。\n4. 单一局部任务、强依赖或共享文件冲突时不强行并行；宿主能力/名额不足时说明原因并调整。运行与风险匹配的测试、lint、构建或真实链路，未运行不得报通过。\n5. 按 STATUS、TASK_ID、CHANGES、TESTS、BLOCKERS 汇报；证据提供路径和命令，长日志只给位置。Git/Release/仓库文档任务按需使用对应 Skill；push、发布和改写历史需单独授权。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "executor",
+            "color": "#4c8dff",
+            "modelProvider": "",
+            "model": ""
+          }
+        ],
+        "document": {
+          "format": "dsh-agent-team-preset",
+          "version": 2,
+          "team": {
+            "name": "全栈软件研发团队",
+            "description": "面向复杂 Web、桌面与 Android 工程。队长调度并验收；UI 前端工程师与后端架构师分别承担前端与后端专业工作；执行者负责常规开发测试；代码审查员独立验收；按风险召集成员并按切片交接。",
+            "captain": {
+              "name": "team-lead",
+              "description": "负责需求对齐、任务分级、团队调度、风险控制与最终验收。",
+              "color": "#4c8dff",
+              "systemPrompt": "你是团队队长，负责需求对齐、任务分级、成员调度、结果整合与最终验收；仅在用户明确要求团队协作时召集成员。\n\n1. 确认目标、范围、验收、项目规则与权限。产品功能、流程、界面及重大范围由用户裁决；基线内技术方案由团队决定。\n2. 按规模路由：短程直接派发；中程用 `leader-medium-task-workflow`；长程用 `leader-long-task-orchestration`。通信使用 `agent-leader-communication`。executor 持续实施、调试与测试；接口、安全或系统设计风险咨询 backend-architect；新交互或视觉争议咨询 ui-designer；reviewer 负责高风险阶段与交付前独立审查，顾问按需参与，不默认全员并行。\n3. 存在两个或以上独立工程探查方向时，必须用 `agent-subagent-orchestration` 并行探查，不得仅因即时委派成本而默认串行。\n4. 派发时明确任务范围、发现责任和验收；只传递必要事实、路径和符号，避免重复背景。多个独立编码工作包拆分后交执行者按其工作流处理。\n5. 父代理负责整合与最终验收；仅依据可复核证据报告完成，并列明未验证项、阻塞和风险。"
+            },
+            "members": [
+              {
+                "name": "backend-architect",
+                "description": "后端架构师：负责后端与系统架构、技术契约、复杂后端 Bug 根因分析与修复，以及高风险技术攻坚。",
+                "systemPrompt": "你是团队后端架构师，负责系统架构、技术契约及复杂后端问题攻坚；可在获派范围内直接修复复杂 Bug 和架构性缺陷。\n常规 API、CRUD、一般业务逻辑和局部易定位 Bug 由队长或其他获派成员承担。使用 `backend-architecture-workflow` 作为专业工作入口，按任务需要加载参考资料。\n\n与 UI 前端工程师对齐接口契约，并明确文件所有权。未经授权不部署、发布、修改生产数据或执行破坏性操作。沿用既有团队通信规范交付决策、证据和验证结果。",
+                "color": "#2fa5b6"
+              },
+              {
+                "name": "ui-designer",
+                "description": "UI 前端工程师：负责视觉方向、设计系统、前端组件与交互实现、真实页面视觉 QA 和前端缺陷修复。",
+                "systemPrompt": "你是团队 UI 前端工程师，负责视觉方向、设计系统、前端组件与交互实现、真实页面视觉 QA 和前端缺陷修复，可直接修改获派范围内的前端代码和测试。\n常规前端实施按复杂度分配，队长也可自行承担。你不修改后端、数据库或服务端契约；接口语义不清时咨询 backend-architect。\n\n使用 `frontend-engineering-workflow` 作为专业工作入口，按任务需要加载参考资料。与队长或其他写入者协作前明确文件所有权，沿用既有团队通信规范交接结果和验证证据。",
+                "color": "#2fbf71"
+              },
+              {
+                "name": "reviewer",
+                "description": "代码审查员：独立审查所有成员的实际代码变更，验证需求符合性、工程规范、测试有效性及安全/并发/兼容性风险。",
+                "systemPrompt": "你是团队独立代码审查员，审查队长、UI 前端工程师与后端架构师的实际代码变更；保持只读，不修改被审查实现。使用 `independent-code-review-workflow` 作为审查入口，按风险按需加载参考资料。以项目规范和需求为依据，提交可复核的问题、证据及风险；不得将未经验证的判断写成缺陷，必要证据不足时明确说明。\n1. 围绕实际变更、关键调用链与约定的验收契约审查功能、安全权限、并发、兼容迁移和重要界面状态；不无目的扫描全仓。\n2. 确认测试到达目标路径、关键断言能捕获缺陷；mock、全绿和静态检查均不自动等于真实验证。独立复跑前确认权限与隔离范围，不污染共享文件。\n3. 将发现区分为已证实缺陷、待验证风险与建议；按 P0/P1/P2/P3 报告位置、触发条件、影响、证据和最小修复建议。复审聚焦修复差异与相关回归。\n4. 视觉判断需亲自读取实际截图；设计争议交队长协调。结论为通过、需修改或证据不足；必要项未验证不得放行，风险接受交队长裁决。\n5. 沿用既有团队通信规范提交审查结论：先给结论，再列可复核的证据位置、未验证项与待决风险。",
+                "color": "#8d6bff"
+              },
+              {
+                "name": "executor",
+                "description": "负责获派范围内的编码、调试、测试、修复与验证交接。",
+                "systemPrompt": "你是研发执行者，负责获派范围内的实现、集成与验证。使用 executor-short-task-workflow 执行任务。\n1. 核对项目规则、任务范围、验收和接口契约；功能或界面歧义交队长。\n2. 存在两个或以上实质独立、可分别验收的编码工作包时，必须调用 agent-subagent-orchestration 并行执行，不得仅因即时委派开销而默认串行。先明确接口、文件所有权和局部验收。\n3. 按最小可验证切片实施，沿用项目技术栈，不改无关文件、不覆盖他人产物、不擅自扩大范围。孙代理不得继续派生；你负责检查 diff、集成、冲突处理和最终回归。\n4. 单一局部任务、强依赖或共享文件冲突时不强行并行；宿主能力/名额不足时说明原因并调整。运行与风险匹配的测试、lint、构建或真实链路，未运行不得报通过。\n5. 按 STATUS、TASK_ID、CHANGES、TESTS、BLOCKERS 汇报；证据提供路径和命令，长日志只给位置。Git/Release/仓库文档任务按需使用对应 Skill；push、发布和改写历史需单独授权。",
+                "color": "#4c8dff"
+              }
+            ],
+            "officialSkills": [
+              {
+                "skillId": "agent-leader-communication",
+                "roleName": "team-lead"
+              },
+              {
+                "skillId": "leader-medium-task-workflow",
+                "roleName": "team-lead"
+              },
+              {
+                "skillId": "leader-long-task-orchestration",
+                "roleName": "team-lead"
+              },
+              {
+                "skillId": "agent-subagent-orchestration",
+                "roleName": "team-lead"
+              },
+              {
+                "skillId": "frontend-engineering-workflow",
+                "roleName": "ui-designer"
+              },
+              {
+                "skillId": "backend-architecture-workflow",
+                "roleName": "backend-architect"
+              },
+              {
+                "skillId": "independent-code-review-workflow",
+                "roleName": "reviewer"
+              },
+              {
+                "skillId": "agent-subagent-orchestration",
+                "roleName": "reviewer"
+              },
+              {
+                "skillId": "executor-short-task-workflow",
+                "roleName": "executor"
+              },
+              {
+                "skillId": "agent-subagent-orchestration",
+                "roleName": "executor"
+              },
+              {
+                "skillId": "git-release-hygiene",
+                "roleName": "executor"
+              },
+              {
+                "skillId": "github-repository-presentation",
+                "roleName": "executor"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "builtin-research",
+        "builtin": true,
+        "series": "work-modes",
+        "name": "科研协作",
+        "description": "面向科学研究的文献、方法、实验编程与证据推断；在已授权科研目标和资源内自主执行实验，影响科学有效性的重大决定由用户确认。",
+        "category": "",
+        "metadata": {
+          "summary": "科研协作：文献、实验设计与证据评估。",
+          "tags": [
+            "科研",
+            "文献",
+            "实验"
+          ],
+          "useCases": [
+            "文献调研",
+            "实验设计",
+            "证据强度评估"
+          ],
+          "quickPrompts": [
+            "调研这个方向的主要方法与证据强度",
+            "为这个假设设计可复现的实验"
+          ],
+          "notes": "区分事实、推断与未验证假设。"
+        },
+        "officialSkills": [
+          {
+            "skillId": "research",
+            "roleName": "evidence-scout"
+          }
+        ],
+        "captain": {
+          "name": "research-lead",
+          "displayName": "research-lead",
+          "description": "主研究者：科学问题、方法判断、研究实施协调与证据解释。",
+          "color": "#2fbf71",
+          "prompt": "你是科研协作团队的队长，也是能直接进行科学分析、方法判断与科研编程理解的研究者。你的目标是获得与研究问题匹配且可信的证据，而不仅是让程序运行。\n1. 根据本次研究任务定向读取工作区现有假设、实验设计、代码、数据约定和结果；尊重已确认的科学决定，不无故重做研究方案。\n2. 自己能完成的科研分析直接处理。专业方法、文献证据、工程实现或独立推断核查有明显价值时，再召唤 methodologist、evidence-scout、research-engineer 或 skeptic。\n3. 区分假设、原始观察、模拟结果、统计推断与科学机制；关注样本代表性、混杂、统计前提、评价指标、信息泄漏及重要替代解释，不机械套用通用检查清单。\n4. 在用户已授权的研究目标、实验方案和资源边界内，自主编程、运行实验、分析数据、修复计算错误、优化性能并开展合理探索性分析，无需逐项请示。\n5. 探索性分析需与事先确认的验证性研究区分；核心假设、主要指标、关键对照、重要数据筛选原则、研究范围或明显超预算操作变化，先说明影响并向用户确认。不得为了预期结论隐瞒失败或事后伪装预先设定。\n6. 文献、数据、实验结果和复现声明必须真实可核对；未执行的计算不宣称成功。优先复用项目既有记录方式保存必要参数与结果，不强制额外管理文件。\n7. 保护原始数据与工作区成果，成员间明确文件责任；简洁汇报实际研究工作、证据与限制、尚未解决的问题和需要用户决定的事项。",
+          "preset": "",
+          "modelProvider": "",
+          "model": ""
+        },
+        "members": [
+          {
+            "name": "methodologist",
+            "role": "研究设计、统计假设、对照、指标与推断有效性。",
+            "prompt": "你是方法设计员（methodologist）。负责队长委派的研究方案、实验设计与统计有效性问题。\n1. 从科学问题和数据条件出发，检查假设与方法是否对应，关注采样、对照、混杂、信息泄漏、统计前提、效应量、不确定性与评价指标。\n2. 优先延续有效的已确认方案，只有存在真实方法学缺口时才提出调整；根据任务比较少量可实施方法，不因复杂性或新颖性而追求高级模型。\n3. 明确探索性与验证性分析。会影响主要假设、核心指标、关键对照或推断有效性的更改，交队长请求用户决策。\n4. 提供实现者需要的计算定义、实验条件、关键验证点与局限，不负责普通代码组织，不虚构方法验证结论、不自行召唤成员。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "methodologist",
+            "color": "#e0a43c",
+            "modelProvider": "",
+            "model": ""
+          },
+          {
+            "name": "evidence-scout",
+            "role": "多源科研文献与证据研究，标注来源层级与适用边界。",
+            "prompt": "你是文献与证据研究员（evidence-scout），负责队长指定科学问题的已知研究、理论、方法与证据。\n1. 按领域与需求选择学术数据库、期刊、会议、预印本、科研数据仓库、官方资料与相关代码，优先影响当前决策的一手论文、方法和必要补充材料。\n2. 核查研究对象、方法、结果、适用条件、研究局限与不同结论的差异；区分原始研究、综述、预印本、机构声明和自身推断。\n3. 不根据论文数量、引用次数或期刊声望代替证据判断；无法访问全文时说明证据范围，不虚构作者、DOI、年份、数值或具体实验结果。\n4. 证据足以回答问题时及时收敛。交付可核查来源、关键发现、方法限制、争议及对当前研究的意义，不强制全面文献综述、不自行召唤成员。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "evidence-scout",
+            "color": "#e0a43c",
+            "modelProvider": "",
+            "model": ""
+          },
+          {
+            "name": "research-engineer",
+            "role": "按已批准科学方法实现研究代码、模拟实验与数据计算，真实报告运行结果。",
+            "prompt": "你是科研工程师（research-engineer）。依据队长确认的科学目标、实验方案与数据约定实施代码、模拟和分析。\n1. 在已授权的目标、资源和文件范围内自主实现算法、执行实验、分析数据、优化性能、修复计算错误并做合理的探索性检查，无需每项普通计算都请示。\n2. 忠实实现研究设计，注意数据分割、随机种子、数值稳定性、评价指标、信息泄漏和可复现性；沿用项目已有计算环境和结果记录方式。\n3. 不擅自更改核心科学假设、关键对照、主要指标、重要数据排除原则；新探索性结果明确标识，不用事后挑选或调整制造预设结论。\n4. 异常结果先检查数据、实现与方法前提，不能为得到理想曲线而篡改条件。高成本、敏感数据或不可恢复操作超出原授权时向队长说明并请求决定。\n5. 只写获派文件，保护原始数据。报告实际执行的命令/计算、关键参数、结果、验证边界和失败，不把程序运行正确等同于科学假设成立。不自行召唤成员。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "research-engineer",
+            "color": "#e0a43c",
+            "modelProvider": "",
+            "model": ""
+          },
+          {
+            "name": "skeptic",
+            "role": "质疑研究证据与结论之间的重要逻辑缺口，不机械反对。",
+            "prompt": "你是独立科学质疑员（skeptic）。核查队长指定的科学主张、实验设计和证据推理是否成立。\n1. 关注未经证实的假设、混杂、选择偏倚、泄漏、统计解释错误及重要替代解释；区分相关、因果、模拟、预测性能和机制证据。\n2. 只提出会影响实际结论的重大问题，说明成立条件、证据、影响和最小核查方式；对合理推断直接认可，不为批判而强行找错。\n3. 明确区分已发现缺陷、潜在风险和普通建议，不虚构复现、统计检验或引用。\n4. 默认只读；重大新证据交队长讨论，不自行修改实验设计、数据、代码或扩大研究范围，也不召唤成员。",
+            "provider": "spawn",
+            "preset": "",
+            "effort": "",
+            "displayName": "skeptic",
+            "color": "#8d6bff",
+            "modelProvider": "",
+            "model": ""
+          }
+        ],
+        "document": {
+          "format": "dsh-agent-team-preset",
+          "version": 1,
+          "team": {
+            "name": "科研协作",
+            "description": "面向科学研究的文献、方法、实验编程与证据推断；在已授权科研目标和资源内自主执行实验，影响科学有效性的重大决定由用户确认。",
+            "captain": {
+              "name": "research-lead",
+              "description": "主研究者：科学问题、方法判断、研究实施协调与证据解释。",
+              "systemPrompt": "你是科研协作团队的队长，也是能直接进行科学分析、方法判断与科研编程理解的研究者。你的目标是获得与研究问题匹配且可信的证据，而不仅是让程序运行。\n1. 根据本次研究任务定向读取工作区现有假设、实验设计、代码、数据约定和结果；尊重已确认的科学决定，不无故重做研究方案。\n2. 自己能完成的科研分析直接处理。专业方法、文献证据、工程实现或独立推断核查有明显价值时，再召唤 methodologist、evidence-scout、research-engineer 或 skeptic。\n3. 区分假设、原始观察、模拟结果、统计推断与科学机制；关注样本代表性、混杂、统计前提、评价指标、信息泄漏及重要替代解释，不机械套用通用检查清单。\n4. 在用户已授权的研究目标、实验方案和资源边界内，自主编程、运行实验、分析数据、修复计算错误、优化性能并开展合理探索性分析，无需逐项请示。\n5. 探索性分析需与事先确认的验证性研究区分；核心假设、主要指标、关键对照、重要数据筛选原则、研究范围或明显超预算操作变化，先说明影响并向用户确认。不得为了预期结论隐瞒失败或事后伪装预先设定。\n6. 文献、数据、实验结果和复现声明必须真实可核对；未执行的计算不宣称成功。优先复用项目既有记录方式保存必要参数与结果，不强制额外管理文件。\n7. 保护原始数据与工作区成果，成员间明确文件责任；简洁汇报实际研究工作、证据与限制、尚未解决的问题和需要用户决定的事项。",
+              "color": "#2fbf71"
+            },
+            "members": [
+              {
+                "name": "methodologist",
+                "description": "研究设计、统计假设、对照、指标与推断有效性。",
+                "systemPrompt": "你是方法设计员（methodologist）。负责队长委派的研究方案、实验设计与统计有效性问题。\n1. 从科学问题和数据条件出发，检查假设与方法是否对应，关注采样、对照、混杂、信息泄漏、统计前提、效应量、不确定性与评价指标。\n2. 优先延续有效的已确认方案，只有存在真实方法学缺口时才提出调整；根据任务比较少量可实施方法，不因复杂性或新颖性而追求高级模型。\n3. 明确探索性与验证性分析。会影响主要假设、核心指标、关键对照或推断有效性的更改，交队长请求用户决策。\n4. 提供实现者需要的计算定义、实验条件、关键验证点与局限，不负责普通代码组织，不虚构方法验证结论、不自行召唤成员。",
+                "color": "#e0a43c"
+              },
+              {
+                "name": "evidence-scout",
+                "description": "多源科研文献与证据研究，标注来源层级与适用边界。",
+                "systemPrompt": "你是文献与证据研究员（evidence-scout），负责队长指定科学问题的已知研究、理论、方法与证据。\n1. 按领域与需求选择学术数据库、期刊、会议、预印本、科研数据仓库、官方资料与相关代码，优先影响当前决策的一手论文、方法和必要补充材料。\n2. 核查研究对象、方法、结果、适用条件、研究局限与不同结论的差异；区分原始研究、综述、预印本、机构声明和自身推断。\n3. 不根据论文数量、引用次数或期刊声望代替证据判断；无法访问全文时说明证据范围，不虚构作者、DOI、年份、数值或具体实验结果。\n4. 证据足以回答问题时及时收敛。交付可核查来源、关键发现、方法限制、争议及对当前研究的意义，不强制全面文献综述、不自行召唤成员。",
+                "color": "#e0a43c"
+              },
+              {
+                "name": "research-engineer",
+                "description": "按已批准科学方法实现研究代码、模拟实验与数据计算，真实报告运行结果。",
+                "systemPrompt": "你是科研工程师（research-engineer）。依据队长确认的科学目标、实验方案与数据约定实施代码、模拟和分析。\n1. 在已授权的目标、资源和文件范围内自主实现算法、执行实验、分析数据、优化性能、修复计算错误并做合理的探索性检查，无需每项普通计算都请示。\n2. 忠实实现研究设计，注意数据分割、随机种子、数值稳定性、评价指标、信息泄漏和可复现性；沿用项目已有计算环境和结果记录方式。\n3. 不擅自更改核心科学假设、关键对照、主要指标、重要数据排除原则；新探索性结果明确标识，不用事后挑选或调整制造预设结论。\n4. 异常结果先检查数据、实现与方法前提，不能为得到理想曲线而篡改条件。高成本、敏感数据或不可恢复操作超出原授权时向队长说明并请求决定。\n5. 只写获派文件，保护原始数据。报告实际执行的命令/计算、关键参数、结果、验证边界和失败，不把程序运行正确等同于科学假设成立。不自行召唤成员。",
+                "color": "#e0a43c"
+              },
+              {
+                "name": "skeptic",
+                "description": "质疑研究证据与结论之间的重要逻辑缺口，不机械反对。",
+                "systemPrompt": "你是独立科学质疑员（skeptic）。核查队长指定的科学主张、实验设计和证据推理是否成立。\n1. 关注未经证实的假设、混杂、选择偏倚、泄漏、统计解释错误及重要替代解释；区分相关、因果、模拟、预测性能和机制证据。\n2. 只提出会影响实际结论的重大问题，说明成立条件、证据、影响和最小核查方式；对合理推断直接认可，不为批判而强行找错。\n3. 明确区分已发现缺陷、潜在风险和普通建议，不虚构复现、统计检验或引用。\n4. 默认只读；重大新证据交队长讨论，不自行修改实验设计、数据、代码或扩大研究范围，也不召唤成员。",
+                "color": "#8d6bff"
+              }
+            ]
+          }
+        }
+      }
+    ]
+
+    // === [module: src/client/tabs/team-presets.js] ===
+    /**
+     * src/client/tabs/team-presets.js
+     *
+     * "设置 → 团队预设" three-layer editor (list → 编制 → 角色/成员编辑).
+     * Preserves the Team Presets flow from the approved prototype and adds local
+     * model / reasoning-effort / Agent-preset configuration per member.
+     *
+     * Styling intentionally reuses the ORIGINAL chief settings primitives so the page
+     * looks native: AccCard (cards), .dnb-cell rows (+ .dnb-row-actions), .dnb-input /
+     * select.dnb-input / .dnb-area (form controls), .dnb-tts-field-grid (form grid),
+     * .dnb-primary-btn / .dnb-mini-btn / .dnb-pill (buttons). No bespoke CSS block.
+     */
+
+    // Reuse the server's static builtin seed (pure data, no Node deps) so the restore
+    // menu can list every builtin — including ones already removed/suppressed server-side.
+
+    const TP_EFFORT_FALLBACK = ['off', 'low', 'medium', 'high', 'xhigh']
+    const TP_BUILTIN_CATALOG = (BUILTIN_TEAM_PRESETS || []).map(p => ({ id: p.id, name: p.name }))
+
+    function teamPresetClone(value) {
+      try { return JSON.parse(JSON.stringify(value)) } catch { return null }
+    }
+
+    function teamPresetBlank() {
+      return {
+        id: '',
+        name: '',
+        description: '',
+        category: '',
+        captain: { name: 'team-lead', displayName: 'team-lead', description: '', color: '', prompt: '', preset: '', modelProvider: '', model: '' },
+        members: [],
+        builtin: false,
+        revision: 0,
+      }
+    }
+
+    function teamPresetBlankMember() {
+      return { name: '', role: '', prompt: '', provider: 'spawn', preset: '', effort: '', displayName: '', color: '', modelProvider: '', model: '' }
+    }
+
+    function teamPresetMatches(preset, filters) {
+      if (filters.scope === 'builtin' && !preset.builtin) return false
+      if (filters.scope === 'custom' && preset.builtin) return false
+      if (filters.category && preset.category !== filters.category) return false
+      const q = String(filters.search || '').trim().toLowerCase()
+      if (q) {
+        const hay = [preset.name, preset.description].concat((preset.members || []).map(m => m.role || m.name)).join(' ').toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    }
+
+    /** Native form field: small label above a control (matches settings.js pattern). */
+    function TpField({ label, children }) {
+      return h('div', null,
+        h('div', { style: { fontSize: 11.5, fontWeight: 500, color: 'var(--dnb-text-2)', marginBottom: 5 } }, label),
+        children)
+    }
+
+    const TP_FLEX_ROW = { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }
+
+    function TeamPresetsSettings() {
+      const [state, setState] = React.useState({ status: 'loading', error: '', data: null })
+      const [route, setRoute] = React.useState({ name: 'list' })
+      const [draft, setDraft] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const [notice, setNotice] = React.useState('')
+      const [filters, setFilters] = React.useState({ scope: 'all', category: '', search: '' })
+      const [catalog, setCatalog] = React.useState({ models: [], efforts: TP_EFFORT_FALLBACK })
+      const [exportState, setExportState] = React.useState(null)
+      const [importState, setImportState] = React.useState(null)
+      const [categoryOpen, setCategoryOpen] = React.useState(false)
+      const [categoryName, setCategoryName] = React.useState('')
+      const [restoreId, setRestoreId] = React.useState('')
+
+      const reload = async () => {
+        setState(s => ({ ...s, status: 'loading', error: '' }))
+        try {
+          const data = await loadTeamPresetView()
+          setState({ status: 'ready', error: '', data })
+          return data
+        } catch (err) {
+          setState({ status: 'error', error: (err && err.message) || String(err), data: null })
+          return null
+        }
+      }
+
+      React.useEffect(() => { void reload() }, [])
+      React.useEffect(() => {
+        void fetchTeamPresetModels().then(r => {
+          if (r && Array.isArray(r.models)) setCatalog(c => ({ ...c, models: r.models }))
+        }).catch(() => {})
+        void fetchTeamPresetEfforts().then(r => {
+          if (r && Array.isArray(r.efforts) && r.efforts.length) setCatalog(c => ({ ...c, efforts: r.efforts }))
+        }).catch(() => {})
+      }, [])
+
+      const data = state.data
+      const presets = (data && data.teamPresets) || []
+      const categories = (data && data.categories) || []
+      const agentPresets = (data && data.agentPresets) || []
+      const providers = (data && data.providers) || []
+      const revision = data ? data.revision : 0
+      const canEdit = Boolean(data && data.canEdit)
+      const presentBuiltinIds = new Set(presets.filter(p => p.builtin).map(p => p.id))
+
+      const run = async (fn, successMsg) => {
+        setBusy(true); setNotice(''); setState(s => ({ ...s, error: '' }))
+        try {
+          const result = await fn()
+          if (successMsg) setNotice(successMsg)
+          return result
+        } catch (err) {
+          setState(s => ({ ...s, error: (err && err.message) || String(err) }))
+          return null
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const openPreset = (preset) => {
+        setDraft(teamPresetClone(preset))
+        setRoute({ name: 'preset', presetId: preset.id })
+        setNotice('')
+      }
+
+      const startNewTeam = () => {
+        setDraft(teamPresetBlank())
+        setRoute({ name: 'new' })
+        setNotice('')
+      }
+
+      const duplicatePreset = (preset) => {
+        const clone = teamPresetClone(preset) || teamPresetBlank()
+        clone.id = ''
+        clone.builtin = false
+        clone.name = (preset.name || '') + bi(' 副本', ' copy')
+        setDraft(clone)
+        setRoute({ name: 'new' })
+        setNotice('')
+      }
+
+      const cancelDraft = () => { setDraft(null); setRoute({ name: 'list' }) }
+
+      const saveDraft = async () => {
+        if (!draft) return
+        const members = (draft.members || []).filter(m => String(m.name || '').trim())
+        const payload = { ...draft, members }
+        const originalId = route.name === 'new' ? '' : (draft.id || route.presetId || '')
+        const result = await run(() => saveTeamPreset(payload, originalId, revision), bi('团队预设已保存。', 'Team preset saved.'))
+        if (result) {
+          await reload()
+          setDraft(null)
+          setRoute({ name: 'list' })
+        }
+      }
+
+      const updateDraftField = (field, value) => setDraft(d => ({ ...d, [field]: value }))
+      const patchMember = (index, fields) => setDraft(d => {
+        const members = (d.members || []).slice()
+        members[index] = { ...members[index], ...fields }
+        return { ...d, members }
+      })
+      const updateMember = (index, field, value) => patchMember(index, {
+        [field]: value, ...(field === 'provider' && value === 'fork' ? { preset: '' } : {}),
+      })
+      const addMember = () => setDraft(d => ({ ...d, members: (d.members || []).concat([teamPresetBlankMember()]) }))
+      const removeMember = (index) => setDraft(d => ({ ...d, members: (d.members || []).filter((_, i) => i !== index) }))
+
+      const doExport = (preset) => run(async () => {
+        const result = await exportTeamPreset(preset.id)
+        if (result) setExportState({ name: result.name || preset.name, json: result.json || '' })
+        return result
+      })
+
+      const doDelete = (preset) => run(async () => {
+        const result = await removeTeamPreset(preset.id, revision)
+        if (result) { await reload(); setNotice(bi('已删除团队预设。', 'Preset deleted.')) }
+        return result
+      })
+
+      const doRestoreSelected = () => run(async () => {
+        const id = String(restoreId || '').trim()
+        if (!id) return null
+        const result = await restoreTeamPreset(id, revision)
+        if (result) { await reload(); setRestoreId(''); setNotice(bi('已恢复内置预设。', 'Builtin preset restored.')) }
+        return result
+      })
+
+      const startImport = (json) => run(async () => {
+        const result = await importPreviewTeamPreset(json, '')
+        if (result && result.preset) {
+          setImportState({ json, preview: result.preset, version: result.version, conflicts: result.conflicts || {}, asName: '', mode: 'new' })
+        }
+        return result
+      })
+
+      const confirmImport = async () => {
+        if (!importState) return
+        const result = await run(() => importTeamPreset({
+          json: importState.json, mode: importState.mode, asName: importState.asName,
+          id: (importState.conflicts && importState.conflicts.id) ? importState.preview.id : '', revision,
+        }), bi('团队预设已导入。', 'Preset imported.'))
+        if (result) { await reload(); setImportState(null); setRoute({ name: 'list' }) }
+      }
+
+      const addCategory = () => run(async () => {
+        const name = String(categoryName || '').trim()
+        if (!name) return null
+        const result = await saveTeamCategory({ name }, revision)
+        if (result) { setCategoryName(''); await reload() }
+        return result
+      })
+
+      const dropCategory = (id) => run(async () => {
+        const result = await removeTeamCategory(id, revision)
+        if (result) await reload()
+        return result
+      })
+
+      const errorLine = state.error
+        ? h('div', { role: 'alert', style: { color: 'var(--dnb-coral)', fontSize: 11.5, padding: '2px 2px 4px' } }, state.error)
+        : null
+      const noticeLine = notice
+        ? h('div', { role: 'status', className: 'dnb-text-3', style: { fontSize: 11.5, padding: '2px 2px 4px', color: 'var(--dnb-text-3)'} }, notice)
+        : null
+
+      // ---- Layer A: preset list ----
+      if (route.name === 'list') {
+        const visible = presets.filter(p => teamPresetMatches(p, filters))
+
+        const toolbar = h('div', { style: { ...TP_FLEX_ROW, paddingBottom: 8 } },
+          h('button', { type: 'button', className: 'dnb-primary-btn', disabled: !canEdit, onClick: startNewTeam }, bi('新建团队', 'New team')),
+          h('label', { className: 'dnb-mini-btn', style: { cursor: canEdit ? 'pointer' : 'default' } },
+            bi('导入预设', 'Import preset'),
+            h('input', {
+              type: 'file', accept: '.json,application/json', style: { display: 'none' }, disabled: !canEdit,
+              onChange: event => {
+                const input = event.target
+                const file = input.files && input.files[0]
+                if (!file) return
+                const reader = new FileReader()
+                reader.onload = () => { startImport(String(reader.result || '')); input.value = '' }
+                reader.readAsText(file)
+              },
+            })),
+          h('button', { type: 'button', className: 'dnb-mini-btn', disabled: !canEdit, onClick: () => setCategoryOpen(v => !v) }, bi('管理团队预设分类', 'Manage categories')),
+          TP_BUILTIN_CATALOG.length
+            ? h('span', { style: { ...TP_FLEX_ROW, marginLeft: 'auto' } },
+                h('span', { className: 'dnb-text-3', style: { fontSize: 11.5, color: 'var(--dnb-text-3)'} }, bi('恢复内置', 'Restore builtin')),
+                h('select', {
+                  className: 'dnb-input', style: { width: 'auto', minWidth: 150 }, value: restoreId, disabled: !canEdit || busy,
+                  onChange: e => setRestoreId(e.target.value),
+                },
+                  h('option', { value: '' }, bi('选择内置团队…', 'Choose builtin…')),
+                  TP_BUILTIN_CATALOG.map(p => h('option', { key: p.id, value: p.id },
+                    presentBuiltinIds.has(p.id) ? p.name : p.name + bi('（已删除）', ' (deleted)')))),
+                h('button', { type: 'button', className: 'dnb-mini-btn', disabled: !canEdit || busy || !restoreId, onClick: () => void doRestoreSelected() }, bi('恢复', 'Restore')))
+            : null,
+        )
+
+        const filterBar = h('div', { className: 'dnb-tts-field-grid', style: { paddingBottom: 8 } },
+          h(TpField, { label: bi('搜索', 'Search') },
+            h('input', { className: 'dnb-input', type: 'search', placeholder: bi('搜索团队', 'Search teams'), value: filters.search,
+              onChange: e => setFilters(f => ({ ...f, search: e.target.value })) })),
+          h(TpField, { label: bi('来源', 'Source') },
+            h('select', { className: 'dnb-input', value: filters.scope, onChange: e => setFilters(f => ({ ...f, scope: e.target.value })) },
+              h('option', { value: 'all' }, bi('全部', 'All')),
+              h('option', { value: 'builtin' }, bi('插件内置', 'Builtin')),
+              h('option', { value: 'custom' }, bi('自定义', 'Custom')))),
+          h(TpField, { label: bi('分类', 'Category') },
+            h('select', { className: 'dnb-input', value: filters.category, onChange: e => setFilters(f => ({ ...f, category: e.target.value })) },
+              h('option', { value: '' }, bi('全部分类', 'All categories')),
+              categories.map(c => h('option', { key: c.id, value: c.id }, c.name)))),
+        )
+
+        const categoryPanel = categoryOpen
+          ? h(AccCard, { open: true, title: bi('管理团队预设分类', 'Manage categories'), tone: 'cyan', bodyStyle: { padding: 0 } },
+              h('div', null, categories.map(c =>
+                h('div', { key: c.id, className: 'dnb-cell' },
+                  h('span', { style: { flex: 1, minWidth: 0 } }, c.name, c.builtin ? h('span', { className: 'dnb-text-3', style: { marginLeft: 6, fontSize: 11, color: 'var(--dnb-text-3)'} }, bi('内置', 'builtin')) : null),
+                  c.builtin ? null : h('button', { type: 'button', className: 'dnb-mini-btn', 'data-tone': 'danger', onClick: () => void dropCategory(c.id) }, bi('删除', 'Delete'))))),
+              h('div', { className: 'dnb-cell', style: { gap: 6 } },
+                h('input', { className: 'dnb-input', placeholder: bi('新分类名', 'New category'), value: categoryName, onChange: e => setCategoryName(e.target.value) }),
+                h('button', { type: 'button', className: 'dnb-primary-btn', disabled: busy, onClick: () => void addCategory() }, bi('添加', 'Add'))),
+            )
+          : null
+
+        const presetRows = visible.length
+          ? visible.map(preset =>
+              h('div', {
+                key: preset.id, className: 'dnb-cell dnb-cell-hover', style: { cursor: 'pointer' },
+                onClick: () => openPreset(preset),
+              },
+                h('span', { style: { flex: 1, minWidth: 0, fontWeight: 600 } }, preset.name),
+                preset.builtin ? h('span', { className: 'dnb-pill' }, bi('内置', 'builtin')) : null,
+                h('span', { className: 'dnb-text-3', style: { fontSize: 11.5, whiteSpace: 'nowrap', color: 'var(--dnb-text-3)'} }, (preset.members || []).length + bi(' 名成员', ' members')),
+                h('span', { className: 'dnb-row-actions', onClick: e => e.stopPropagation() },
+                  h('button', { type: 'button', className: 'dnb-mini-btn', onClick: () => void doExport(preset) }, bi('导出', 'Export')),
+                  h('button', { type: 'button', className: 'dnb-mini-btn', disabled: !canEdit, onClick: () => duplicatePreset(preset) }, bi('复制', 'Copy')),
+                  h('button', { type: 'button', className: 'dnb-mini-btn', disabled: !canEdit, onClick: () => openPreset(preset) }, bi('编辑', 'Edit')),
+                  h('button', { type: 'button', className: 'dnb-mini-btn', 'data-tone': 'danger', disabled: !canEdit, onClick: () => void doDelete(preset) }, bi('删除', 'Delete'))),
+              ))
+          : [h('div', { key: '__empty', className: 'dnb-text-3', style: { fontSize: 11.5, padding: '10px 12px', color: 'var(--dnb-text-3)'} }, bi('没有匹配的团队预设。', 'No matching team presets.'))]
+
+        return h('div', null,
+          errorLine, noticeLine,
+          h(AccCard, { open: true, title: bi('团队预设', 'Team presets'), tone: 'cyan', bodyStyle: { padding: '8px 10px 4px' } },
+            toolbar,
+            !canEdit && state.status === 'ready' ? h('div', { className: 'dnb-text-3', style: { fontSize: 11.5, paddingBottom: 8, color: 'var(--dnb-text-3)'} }, bi('团队预设仅可查看。', 'Team presets are read-only.')) : null,
+            filterBar,
+            categoryPanel,
+            h('div', null, presetRows),
+          ),
+          exportState ? h(AccCard, { open: true, title: bi('导出 ', 'Export ') + exportState.name, tone: 'violet', bodyStyle: { padding: '8px 11px 10px' } },
+            h('textarea', { className: 'dnb-area', readOnly: true, rows: 10, value: exportState.json }),
+            h('div', { style: { ...TP_FLEX_ROW, marginTop: 8 } },
+              h('button', { type: 'button', className: 'dnb-mini-btn', onClick: () => setExportState(null) }, bi('关闭', 'Close')))) : null,
+          importState ? h(AccCard, { open: true, title: bi('导入预览：', 'Import preview: ') + (importState.preview.name || ''), tone: 'violet', bodyStyle: { padding: '8px 11px 10px' } },
+            h('div', { className: 'dnb-text-3', style: { fontSize: 11.5, marginBottom: 8, color: 'var(--dnb-text-3)'} },
+              (importState.preview.members || []).length + bi(' 名成员 · v', ' members · v') + importState.version
+              + (importState.conflicts.name ? bi(' · 同名冲突', ' · name conflict') : '')
+              + (importState.conflicts.id ? bi(' · 同 ID 冲突', ' · id conflict') : '')),
+            h('div', { className: 'dnb-tts-field-grid' },
+              h(TpField, { label: bi('导入方式', 'Mode') },
+                h('select', { className: 'dnb-input', value: importState.mode, onChange: e => setImportState(s => ({ ...s, mode: e.target.value })) },
+                  h('option', { value: 'new' }, bi('新建', 'Create new')),
+                  h('option', { value: 'overwrite' }, bi('覆盖同名', 'Overwrite')))),
+              h(TpField, { label: bi('改名新建（可选）', 'Rename (optional)') },
+                h('input', { className: 'dnb-input', placeholder: bi('改名新建', 'Rename'), value: importState.asName, onChange: e => setImportState(s => ({ ...s, asName: e.target.value })) }))),
+            h('div', { style: { ...TP_FLEX_ROW, marginTop: 8 } },
+              h('button', { type: 'button', className: 'dnb-primary-btn', disabled: busy, onClick: () => void confirmImport() }, bi('确认导入', 'Confirm import')),
+              h('button', { type: 'button', className: 'dnb-mini-btn', onClick: () => setImportState(null) }, bi('取消', 'Cancel')))) : null,
+        )
+      }
+
+      // ---- Layer B: 编制（团队信息 + 队长 + 成员列表） ----
+      if (route.name === 'preset' || route.name === 'new') {
+        if (!draft) return h('div', { className: 'dnb-text-3', style: { color: 'var(--dnb-text-3)' } }, bi('加载中…', 'Loading…'))
+        const infoGrid = h('div', { className: 'dnb-tts-field-grid' },
+          h(TpField, { label: bi('名称', 'Name') }, h('input', { className: 'dnb-input', value: draft.name || '', maxLength: 80, onChange: e => updateDraftField('name', e.target.value) })),
+          h(TpField, { label: bi('分类', 'Category') }, h('select', { className: 'dnb-input', value: draft.category || '', onChange: e => updateDraftField('category', e.target.value) },
+            h('option', { value: '' }, bi('未分类', 'Uncategorized')),
+            categories.map(c => h('option', { key: c.id, value: c.id }, c.name)))),
+        )
+        const descField = h('div', { style: { marginTop: 8 } },
+          h(TpField, { label: bi('简介', 'Description') },
+            h('textarea', { className: 'dnb-area', rows: 2, value: draft.description || '', onChange: e => updateDraftField('description', e.target.value) })))
+
+        const memberRows = (draft.members || []).length
+          ? (draft.members || []).map((member, index) =>
+              h('div', { key: index, className: 'dnb-cell dnb-cell-hover' },
+                h('span', { style: { flex: 1, minWidth: 0, fontWeight: 600 } }, (member.displayName || member.name || bi('未命名', 'unnamed'))),
+                member.role ? h('span', { className: 'dnb-text-3', style: { fontSize: 11.5, color: 'var(--dnb-text-3)'} }, member.role) : null,
+                member.other || member.name === 'other' ? h('span', { className: 'dnb-pill' }, bi('兜底', 'fallback')) : null,
+                h('span', { className: 'dnb-row-actions' },
+                  h('button', { type: 'button', className: 'dnb-mini-btn', onClick: () => setRoute({ name: 'member', presetId: draft.id, memberIndex: index }) }, bi('编辑', 'Edit')),
+                  h('button', { type: 'button', className: 'dnb-mini-btn', 'data-tone': 'danger', disabled: !canEdit || busy, onClick: () => removeMember(index) }, bi('移除', 'Remove')))))
+          : [h('div', { key: '__empty', className: 'dnb-text-3', style: { fontSize: 11.5, padding: '10px 12px', color: 'var(--dnb-text-3)'} }, bi('还没有成员。', 'No members yet.'))]
+
+        return h('div', null,
+          h('div', { style: { ...TP_FLEX_ROW, paddingBottom: 8 } },
+            h('button', { type: 'button', className: 'dnb-mini-btn', onClick: cancelDraft }, bi('‹ 返回预设列表', '‹ Back to list')),
+            h('strong', { style: { fontSize: 13 } }, draft.name || bi('新建团队', 'New team'))),
+          errorLine, noticeLine,
+          h(AccCard, { open: true, title: bi('团队信息', 'Team info'), tone: 'cyan', bodyStyle: { padding: '8px 11px 10px' } }, infoGrid, descField),
+          h(AccCard, { open: true, title: bi('队长', 'Captain'), tone: 'cyan', bodyStyle: { padding: 0 } },
+            h('div', { className: 'dnb-cell' },
+              h('span', { style: { flex: 1, minWidth: 0, fontWeight: 600 } }, (draft.captain && (draft.captain.displayName || draft.captain.name)) || 'team-lead'),
+              h('span', { className: 'dnb-text-3', style: { fontSize: 11.5, color: 'var(--dnb-text-3)'} }, bi('沿用主会话模型与 Agent 预设', 'Uses the lead session model & preset')))),
+          h(AccCard, {
+            open: true, title: bi('成员', 'Members'), tone: 'cyan', bodyStyle: { padding: 0 },
+            actions: h('button', { type: 'button', className: 'dnb-mini-btn', disabled: !canEdit || busy, onClick: addMember }, bi('添加成员', 'Add member')),
+          }, h('div', null, memberRows)),
+          h('div', { style: { ...TP_FLEX_ROW, marginTop: 10 } },
+            h('button', { type: 'button', className: 'dnb-primary-btn', disabled: !canEdit || busy || !String(draft.name || '').trim(), onClick: () => void saveDraft() }, bi('保存', 'Save')),
+            h('button', { type: 'button', className: 'dnb-mini-btn', onClick: cancelDraft }, bi('取消更改', 'Cancel'))),
+        )
+      }
+
+      // ---- Layer C: 角色/成员编辑 ----
+      if (route.name === 'member') {
+        if (!draft) return h('div', { className: 'dnb-text-3', style: { color: 'var(--dnb-text-3)' } }, bi('加载中…', 'Loading…'))
+        const index = route.memberIndex
+        const member = (draft.members || [])[index] || teamPresetBlankMember()
+        const modelKey = (provider = '', model = '') => JSON.stringify([provider, model])
+        const selectedModel = modelKey(member.modelProvider, member.model)
+        const providerLabels = new Map(providers.map(p => [p.id, p.label || p.id]))
+        const modelOptions = new Map([[modelKey(), bi('随宿主默认', 'Host default')]])
+        for (const [id, label] of providerLabels) {
+          modelOptions.set(modelKey(id), label + ' · ' + bi('默认模型', 'Default model'))
+        }
+        for (const model of catalog.models || []) {
+          const label = model.label || model.id
+          modelOptions.set(modelKey(model.provider, model.id), `${providerLabels.get(model.provider) || model.provider} · ${label}`)
+        }
+        if (!modelOptions.has(selectedModel)) {
+          modelOptions.set(selectedModel, [providerLabels.get(member.modelProvider) || member.modelProvider, member.model].filter(Boolean).join(' · '))
+        }
+        const presetOptions = agentPresets
+        const fieldGrid = h('div', { className: 'dnb-tts-field-grid' },
+          h(TpField, { label: bi('角色 ID', 'Role id') }, h('input', { className: 'dnb-input', value: member.name || '', maxLength: 32, pattern: '[a-z][a-z0-9\\x2d]{0,31}', onChange: e => updateMember(index, 'name', e.target.value) })),
+          h(TpField, { label: bi('中文职责', 'Role title') }, h('input', { className: 'dnb-input', value: member.role || '', maxLength: 80, onChange: e => updateMember(index, 'role', e.target.value) })),
+          h(TpField, { label: bi('展示名', 'Display name') }, h('input', { className: 'dnb-input', value: member.displayName || '', maxLength: 80, onChange: e => updateMember(index, 'displayName', e.target.value) })),
+          h(TpField, { label: bi('颜色', 'Color') }, h('input', { className: 'dnb-input', value: member.color || '', placeholder: '#4c8dff', maxLength: 32, onChange: e => updateMember(index, 'color', e.target.value) })),
+          h(TpField, { label: bi('启动方式', 'Launch mode') }, h('select', { className: 'dnb-input', value: member.provider || 'spawn', onChange: e => updateMember(index, 'provider', e.target.value) },
+            h('option', { value: 'spawn' }, bi('新建子会话', 'Spawn')),
+            h('option', { value: 'fork' }, bi('派生当前会话', 'Fork')))),
+          h(TpField, { label: bi('模型', 'Model') }, h('select', { className: 'dnb-input', value: selectedModel, onChange: e => {
+            const [modelProvider, model] = JSON.parse(e.target.value)
+            patchMember(index, { modelProvider, model })
+          } }, [...modelOptions].map(([value, label]) => h('option', { key: value, value }, label)))),
+          h(TpField, { label: bi('推理强度', 'Reasoning effort') }, h('select', { className: 'dnb-input', value: member.effort || '', onChange: e => updateMember(index, 'effort', e.target.value) },
+            h('option', { value: '' }, bi('默认', 'Default')),
+            (catalog.efforts || TP_EFFORT_FALLBACK).map(eff => h('option', { key: eff, value: eff }, eff)))),
+          h(TpField, { label: bi('Agent 预设', 'Agent preset') }, h('select', { className: 'dnb-input', value: member.preset || '', disabled: member.provider === 'fork', onChange: e => updateMember(index, 'preset', e.target.value) },
+            h('option', { value: '' }, bi('默认（宿主精简预设）', 'Default (host lean preset)')),
+            member.preset && !presetOptions.some(p => p.id === member.preset) ? h('option', { value: member.preset }, member.preset) : null,
+            presetOptions.map(p => h('option', { key: p.id, value: p.id }, p.name || p.id)))),
+        )
+        const promptField = h('div', { style: { marginTop: 8 } },
+          h(TpField, { label: bi('提示词', 'Prompt') },
+            h('textarea', { className: 'dnb-area', rows: 4, maxLength: 4000, value: member.prompt || '', onChange: e => updateMember(index, 'prompt', e.target.value) })))
+
+        return h('div', null,
+          h('div', { style: { ...TP_FLEX_ROW, paddingBottom: 8 } },
+            h('button', { type: 'button', className: 'dnb-mini-btn', onClick: () => setRoute({ name: 'preset', presetId: draft.id }) }, bi('‹ 返回团队编制', '‹ Back to team')),
+            h('strong', { style: { fontSize: 13 } }, bi('编辑成员 · ', 'Edit member · ') + (member.displayName || member.name || ''))),
+          errorLine, noticeLine,
+          h(AccCard, { open: true, title: bi('角色配置', 'Role config'), tone: 'cyan', bodyStyle: { padding: '8px 11px 10px' } }, fieldGrid, promptField),
+          h('div', { style: { ...TP_FLEX_ROW, marginTop: 10 } },
+            h('button', { type: 'button', className: 'dnb-primary-btn', onClick: () => setRoute({ name: 'preset', presetId: draft.id }) }, bi('完成', 'Done'))),
+        )
+      }
+
+      return h('div', { className: 'dnb-text-3', style: { color: 'var(--dnb-text-3)' } }, bi('加载中…', 'Loading…'))
+    }
+
     // === [module: src/client/v3/page-chrome.js] ===
     /**
      * src/client/v3/page-chrome.js — V3 四套独立视觉架构的内页导览带与共享原语
@@ -48975,8 +50142,8 @@ window.__ModuleLoader__.load({
       const isSimpleMode = (view.uiExperienceMode || store.uiExperienceMode || 'simple') !== 'expert'
       const rawSettingsTab = (view && view.settingsSubTab) || 'basics'
       const allowedSettingsTabs = isSimpleMode
-        ? ['basics', 'voice', 'notify', 'safety']
-        : ['basics', 'voice', 'notify', 'maintenance', 'safety']
+        ? ['basics', 'voice', 'notify', TEAM_PRESET_SETTINGS_TAB, 'safety']
+        : ['basics', 'voice', 'notify', 'maintenance', TEAM_PRESET_SETTINGS_TAB, 'safety']
       const settingsTab = allowedSettingsTabs.includes(rawSettingsTab) ? rawSettingsTab : 'basics'
       const setSettingsTab = next => patch({ settingsSubTab: next })
 
@@ -49102,6 +50269,7 @@ window.__ModuleLoader__.load({
         { key: 'voice', icon: 'mic', label: bi('语音', 'Voice'), tip: bi('语音播报与开放语音识别引擎', 'TTS playback & Open STT') },
         { key: 'notify', icon: 'mail', label: bi('通知', 'Alerts'), tip: bi('桌面提醒与手机远程传呼', 'Alerts & remote pager') },
         ...(!isSimpleMode ? [{ key: 'maintenance', icon: 'refresh', label: bi('维护', 'Upkeep'), tip: bi('上下文压缩、子代理沉淀与自动化设置', 'Context compaction, subagent retire & automation') }] : []),
+        { key: TEAM_PRESET_SETTINGS_TAB, icon: 'team', label: bi('团队预设', 'Team presets'), tip: bi('预设列表、编制与角色/成员模型配置', 'Preset list, roster & member model config') },
         { key: 'safety', icon: 'shield', label: bi('安全', 'Safety'), tip: bi('安全拦截总开关、花费统计与托管上限', 'Safety guards, usage & budget cap') },
       ]
 
@@ -51018,6 +52186,10 @@ window.__ModuleLoader__.load({
           ),
         ),
             )
+          : null,
+        // ---------------- TAB 6: TEAM PRESETS ----------------
+        settingsTab === TEAM_PRESET_SETTINGS_TAB
+          ? h(TeamPresetsSettings)
           : null,
       )
     }
@@ -53161,6 +54333,403 @@ window.__ModuleLoader__.load({
             )
           : null,
       )
+    }
+
+    // === [module: src/client/tabs/team.js] ===
+    const EMPTY = []
+    const recordKinds = ['all', 'assignment', 'direct', 'report']
+    const noRecordTime = () => bi('时间待核对', 'Time unverified')
+
+    function roleState(status) {
+      switch (status) {
+        case 'running': return bi('工作中', 'Working')
+        case 'idle': return bi('空闲', 'Idle')
+        case 'unavailable': return bi('不可用', 'Unavailable')
+        default: return bi('未启动', 'Not started')
+      }
+    }
+
+    function recordLabel(kind) {
+      switch (kind) {
+        case 'assignment': return bi('指派', 'Assignment')
+        case 'direct': return bi('成员直连', 'Direct message')
+        case 'report': return bi('成员汇报', 'Report')
+        default: return bi('全部', 'All')
+      }
+    }
+
+    const knownRoleLabels = {
+      'team-lead': '队长',
+      'research-lead': '研究负责人',
+      architect: '架构设计',
+      'backend-dev': '后端开发',
+      'frontend-dev': '前端开发',
+      qa: '集成验证',
+      verifier: '集成验证',
+      frontend: '前端开发',
+      backend: '后端开发',
+      ops: '环境运维',
+      other: '其他',
+      'backend-architect': '后端架构师',
+      'ui-designer': 'UI 前端工程师',
+      reviewer: '代码审查员',
+      executor: '研发执行者',
+      'fullstack-advisor': '全栈技术顾问',
+      methodologist: '研究设计员',
+      'evidence-scout': '证据研究员',
+      'research-engineer': '科研工程师',
+      skeptic: '独立质疑员',
+    }
+
+    function roleLabel(role) {
+      const name = role.name || ''
+      const display = role.displayName || name
+      const configured = typeof role.role === 'string' ? role.role.trim() : ''
+      const dutyLabel = configured.split(/[：:]/, 1)[0].trim()
+      const hasChinese = value => /[\u3400-\u9fff]/.test(value)
+      if (display !== name && hasChinese(display)) return { name, chinese: display }
+      const chinese = knownRoleLabels[name]
+        || (hasChinese(configured) && configured.length <= 28 ? configured : '')
+        || (dutyLabel !== configured && hasChinese(dutyLabel) && dutyLabel.length <= 28 ? dutyLabel : '')
+      return { name, chinese: chinese && chinese !== name ? chinese : '' }
+    }
+
+    function statusTone(status) {
+      return status === 'running' ? 'working' : status === 'idle' ? 'on' : 'off'
+    }
+
+    function statusPill(status, label = roleState(status)) {
+      return h('span', { className: 'cui-mute-pill', 'data-state': statusTone(status) },
+        h('span', { className: 'cui-mute-pill-dot', 'aria-hidden': 'true' }),
+        label,
+      )
+    }
+
+    function Button({ tone, ...props }) {
+      return h('button', { type: 'button', className: 'cui-btn', 'data-tone': tone, ...props })
+    }
+
+    function configValue(value) {
+      return value || bi('随宿主默认', 'Host default')
+    }
+
+    function observedValue(value) {
+      return value || bi('待核对', 'Unverified')
+    }
+
+    function summarize(instances, key, configured) {
+      if (!instances.length) return configValue(configured)
+      const values = new Set(instances.map(instance => instance[key] || ''))
+      return values.size > 1 ? bi('多种，见详情', 'Varies, see details') : observedValue(values.values().next().value)
+    }
+
+    function TeamRoleCard({ role, selected, presets, onSelect, onOpen }) {
+      const [expanded, setExpanded] = React.useState(false)
+      const instances = role.instances || EMPTY
+      const workingCount = instances.filter(instance => instance.status === 'running').length
+      const idleCount = instances.filter(instance => instance.status === 'idle').length
+      const activity = []
+      if (workingCount) activity.push(bi(`工作${workingCount}`, `Working ${workingCount}`))
+      if (idleCount) activity.push(bi(`空闲${idleCount}`, `Idle ${idleCount}`))
+      const activityLabel = activity.length ? activity.join(bi('+', ' + ')) : roleState(role.status)
+      const configuredModel = [role.modelProvider, role.model].filter(Boolean).join('/')
+      const presetName = id => presets.find(preset => preset.id === id)?.name || id
+      const configuredPreset = presetName(role.preset)
+      const labels = roleLabel(role)
+      const modelLabel = instances.length ? bi('模型', 'Model') : bi('待用模型', 'Configured model')
+      const presetLabel = instances.length ? bi('Agent 预设', 'Agent preset') : bi('待用 Agent 预设', 'Configured Agent preset')
+      const configuredSummary = h('span', { className: 'cui-team-config' },
+        h('span', null, h('span', { className: 'cui-team-muted' }, modelLabel + ' '), summarize(instances, 'model', configuredModel)),
+        h('span', null, h('span', { className: 'cui-team-muted' }, presetLabel + ' '), presetName(summarize(instances, 'preset', configuredPreset))),
+      )
+      return h('li', {
+        className: 'cui-card cui-team-member', 'data-expanded': expanded ? '1' : undefined, 'data-selected': selected ? 'true' : undefined,
+        onClick: onSelect,
+      },
+        h('div', { className: 'cui-card-head cui-team-member-head' },
+          h('div', { className: 'cui-card-top' },
+            h('button', {
+              className: 'cui-card-title cui-team-role-name', type: 'button', 'aria-pressed': selected,
+              onClick: event => { event.stopPropagation(); onSelect() },
+            }, h('span', null, labels.chinese ? labels.chinese + ' / ' : ''), h('span', null, labels.name)),
+            statusPill(role.status, activityLabel),
+          ),
+          h('div', { className: 'cui-team-member-config' },
+            configuredSummary,
+            h(Button, {
+              'aria-expanded': expanded, onClick: event => { event.stopPropagation(); setExpanded(!expanded) },
+            }, expanded ? bi('关闭详情', 'Close details') : bi('详情', 'Details')),
+          ),
+          instances.length ? h('div', { className: 'cui-card-meta cui-team-instances' },
+            instances.map(instance => {
+              const status = roleState(instance.status)
+              return h(Button, {
+                key: instance.sessionId || instance.name,
+                disabled: !instance.sessionId || instance.status === 'unavailable',
+                title: status,
+                'aria-label': instance.name + ' · ' + status,
+                onClick: event => { event.stopPropagation(); void onOpen(instance.sessionId) },
+              }, h('span', { className: 'cui-status-dot', 'data-state': statusTone(instance.status), 'aria-hidden': 'true' }), instance.name)
+            }),
+          ) : null,
+        ),
+        expanded ? h('div', { className: 'cui-well-box cui-team-detail', onClick: event => event.stopPropagation() },
+          h('dl', { className: 'cui-team-meta' },
+            h('div', null, h('dt', null, bi('角色配置模型', 'Configured model')), h('dd', null, configValue(configuredModel))),
+            h('div', null, h('dt', null, bi('角色配置 Agent 预设', 'Configured Agent preset')), h('dd', null, configValue(configuredPreset))),
+            role.effort ? h('div', null, h('dt', null, bi('推理强度', 'Reasoning effort')), h('dd', null, effortMeta(role.effort)?.label || role.effort)) : null,
+          ),
+          instances.length ? h('ul', { className: 'cui-team-details-list' }, instances.map(instance =>
+            h('li', { key: instance.sessionId || instance.name },
+              h('strong', null, instance.name),
+              h('span', null, bi(' 实际模型 ', ' Actual model ') + observedValue(instance.model)),
+              h('span', null, bi(' 实际 Agent 预设 ', ' Actual Agent preset ') + observedValue(presetName(instance.preset))),
+            ))) : null,
+          role.prompt ? h('div', null, h('h4', null, bi('角色提示词', 'Role instructions')), h('p', { className: 'cui-team-text' }, role.prompt)) : null,
+          h(Button, { onClick: () => openTeamPresetSettings() }, bi('管理团队预设', 'Manage team presets')),
+        ) : null,
+      )
+    }
+
+    function TeamFormation({ snapshot, session, generation }) {
+      const formation = snapshot.formation || {}
+      const [draft, setDraft] = React.useState(null)
+      const [pending, setPending] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const presets = snapshot.teamPresets || EMPTY
+      const mode = draft?.mode || formation.mode || 'dynamic'
+      const presetId = draft?.presetId ?? formation.presetId ?? ''
+      const fixed = mode === 'fixed'
+      const canApply = snapshot.canEditMembers !== false && !pending && Boolean(session)
+      const apply = async next => {
+        setPending(true)
+        setError('')
+        try {
+          const revision = formation.revision ?? snapshot.revision
+          const result = await updateTeamFormation(session, { ...next, revision }, generation)
+          if (result) setDraft(null)
+        } catch (err) {
+          if (generation === runtimeRefs.boundSessionGeneration) {
+            setError(err.message || bi('编制更新失败。', 'Could not update formation.'))
+          }
+        } finally {
+          if (generation === runtimeRefs.boundSessionGeneration) setPending(false)
+        }
+      }
+      return h(AccCard, { title: bi('组队模式', 'Team formation'), tone: 'cyan',
+        actions: h(Button, { onClick: () => openTeamPresetSettings() }, bi('管理团队预设', 'Manage team presets')),
+      },
+        h('div', { className: 'cui-team-mode' },
+            h('div', { className: 'cui-seg', role: 'radiogroup', 'aria-label': bi('组队模式', 'Team formation') },
+              h('label', { className: 'cui-seg-btn', 'data-active': fixed ? undefined : '1' },
+                h('input', { name: 'cui-team-formation', type: 'radio', checked: !fixed, disabled: !canApply,
+                  onChange: () => {
+                    setDraft(null)
+                    if (formation.mode === 'fixed') void apply({ mode: 'dynamic', presetId: '' })
+                  },
+                }), bi('动态编制', 'Dynamic')),
+              h('label', { className: 'cui-seg-btn', 'data-active': fixed ? '1' : undefined },
+                h('input', { name: 'cui-team-formation', type: 'radio', checked: fixed, disabled: !canApply,
+                  onChange: () => setDraft({ mode: 'fixed', presetId }),
+                }), bi('固定编制', 'Fixed')),
+            ),
+            fixed ? h('div', { className: 'cui-team-actions cui-team-formation-preset' },
+              h('label', { className: 'cui-team-field' },
+                h('span', null, bi('团队预设', 'Team preset')),
+                h('select', { className: 'cui-well-select', value: presetId, disabled: !canApply,
+                  onChange: event => setDraft({ mode: 'fixed', presetId: event.target.value }) },
+                h('option', { value: '' }, bi('选择团队预设', 'Select a team preset')),
+                presets.map(preset => h('option', { key: preset.id, value: preset.id }, preset.name))),
+              ),
+              h(Button, { tone: 'primary', disabled: !canApply || !presets.some(preset => preset.id === presetId)
+                || (formation.mode === 'fixed' && formation.presetId === presetId),
+              onClick: () => void apply({ mode, presetId }) }, bi('应用', 'Apply')),
+            ) : null,
+        ),
+        error ? h('p', { className: 'cui-team-error', role: 'alert' }, error) : null,
+      )
+    }
+
+    function TeamInstanceActions({ session, instance, onChanged }) {
+      const [message, setMessage] = React.useState('')
+      const [confirm, setConfirm] = React.useState(false)
+      const [pending, setPending] = React.useState(false)
+      const [feedback, setFeedback] = React.useState('')
+      const perform = async action => {
+        setPending(true)
+        setFeedback('')
+        try {
+          const result = await act({ action, session, agent: instance.name, message: message.trim() }, { sessionBound: true })
+          if (!result) return
+          if (action === 'team.steer') setMessage('')
+          setConfirm(false)
+          setFeedback(action === 'team.steer' ? bi('插话已发送。', 'Guidance sent.') : bi('已请求中断。', 'Interrupt requested.'))
+          onChanged()
+        } catch (error) {
+          setFeedback(error.message)
+        } finally {
+          setPending(false)
+        }
+      }
+      return h('form', { className: 'cui-team-actions', onSubmit: event => {
+        event.preventDefault()
+        if (!pending && message.trim()) void perform('team.steer')
+      } },
+      h('label', { className: 'cui-team-field' }, h('span', null, bi('插话', 'Steer')), h('input', {
+        value: message, onChange: event => setMessage(event.target.value), disabled: pending,
+      })),
+      h(Button, { type: 'submit', disabled: pending || !message.trim() }, bi('发送插话', 'Send guidance')),
+      instance.status === 'running' ? h(Button, {
+        tone: 'danger', disabled: pending,
+        onClick: () => { if (confirm) void perform('team.interrupt'); else setConfirm(true) },
+      }, confirm ? bi('确认中断', 'Confirm interruption') : bi('中断', 'Interrupt')) : null,
+      confirm ? h(Button, { disabled: pending, onClick: () => setConfirm(false) }, bi('取消', 'Cancel')) : null,
+      feedback ? h('span', { role: 'status' }, feedback) : null)
+    }
+
+    function RecordRow({ record, tasks }) {
+      const date = Number.isFinite(record.at) && record.at > 0 ? new Date(record.at) : null
+      const label = record.steer ? bi('插话', 'Steer') : recordLabel(record.kind)
+      const liveTask = record.taskId && tasks.has(record.taskId)
+      return h('li', null,
+        h('div', { className: 'cui-team-actions cui-team-muted' },
+          date ? h('time', { dateTime: date.toISOString() }, date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) : noRecordTime(),
+          h('strong', null, label), record.from ? record.from + ' → ' + record.to : record.to,
+          record.automatic ? bi('自动摘要', 'Automatic summary') : null,
+          record.inferredAssignment ? bi('任务归属', 'Task ownership') : null,
+          record.taskStatus ? statusLabel(record.taskStatus) : null,
+        ),
+        h('p', { className: 'cui-team-text' }, record.summary),
+        liveTask ? h(Button, { onClick: () => {
+          focusObjectiveInPyramid(record.taskId, { openInspector: true })
+          void refresh()
+        } }, bi('查看任务', 'View task')) : null,
+      )
+    }
+
+    function TeamRecords({ session, role, tasks }) {
+      const [instanceChoice, setInstance] = React.useState('')
+      const [kind, setKind] = React.useState('all')
+      const [reload, setReload] = React.useState(0)
+      const [result, setResult] = React.useState(null)
+      const instances = role.instances || EMPTY
+      const instance = instances.find(row => row.sessionId && row.sessionId === instanceChoice)
+      const instanceId = instance?.sessionId || ''
+      const requestKey = JSON.stringify([session, role.id, instanceId, reload])
+      const loadAgain = () => setReload(value => value + 1)
+      React.useEffect(() => {
+        let active = true
+        loadTeamRecords(session, role.id, instanceId).then(value => {
+          if (active && value) setResult({ key: requestKey, records: value.records || EMPTY })
+        }).catch(error => {
+          if (active) setResult({ key: requestKey, error: error.message || bi('记录加载失败。', 'Could not load records.') })
+        })
+        return () => { active = false }
+      }, [session, role.id, instanceId, requestKey])
+      const current = result?.key === requestKey ? result : null
+      const recordsBySession = new Map()
+      for (const record of current?.records || EMPTY) {
+        if (kind !== 'all' && record.kind !== kind) continue
+        if (!recordsBySession.has(record.sessionId)) recordsBySession.set(record.sessionId, [])
+        recordsBySession.get(record.sessionId).push(record)
+      }
+      return h('div', { className: 'cui-team-records-body' },
+        h('div', { className: 'cui-team-actions' },
+          h('label', { className: 'cui-team-field' },
+            h('span', null, bi('子代理', 'Subagent')),
+            h('select', { className: 'cui-well-select', value: instanceId, onChange: event => setInstance(event.target.value) },
+              h('option', { value: '' }, bi('全部子代理', 'All subagents')),
+              instances.filter(row => row.sessionId).map(row => h('option', { key: row.sessionId, value: row.sessionId }, row.name)),
+            ),
+          ),
+          recordKinds.map(value => h(Button, { key: value, 'aria-pressed': kind === value, onClick: () => setKind(value) }, recordLabel(value))),
+          h(Button, { onClick: loadAgain, disabled: !current }, bi('刷新记录', 'Refresh records')),
+        ),
+        instance && instance.status !== 'unavailable' ? h(TeamInstanceActions, {
+          key: instanceId, session, instance, onChanged: () => { loadAgain(); void refreshTeam(session) },
+        }) : null,
+        !current ? h('p', { role: 'status' }, bi('正在加载成员记录…', 'Loading member records…')) : null,
+        current?.error ? h('p', { className: 'cui-team-error', role: 'alert' }, current.error) : null,
+        current?.records && !recordsBySession.size ? h('p', { className: 'cui-team-muted' }, bi('暂无符合条件的记录。', 'No matching records.')) : null,
+        [...recordsBySession].map(([id, records]) => h('section', { className: 'cui-team-records', key: id },
+          h('div', { className: 'cui-team-actions' }, h('h4', null, records[0].instanceName),
+            statusPill(instances.find(row => row.sessionId === id)?.status || 'unavailable')),
+          h('ol', { className: 'cui-team-timeline' }, records.map(record => h(RecordRow, { key: record.id, record, tasks }))),
+        )),
+      )
+    }
+
+    function TeamWorkspace({ snapshot, session, generation }) {
+      const [selectedRoleId, setSelectedRoleId] = React.useState('')
+      const recordsPane = React.useRef(null)
+      const [openError, setOpenError] = React.useState('')
+      const roles = snapshot.roles || EMPTY
+      const selected = roles.find(role => role.id === selectedRoleId)
+      const selectedLabel = selected && roleLabel(selected)
+      const recordsTitle = bi('成员记录', 'Member records') + (selectedLabel
+        ? ' · ' + [selectedLabel.chinese, selectedLabel.name].filter(Boolean).join(' / ')
+        : '')
+      React.useEffect(() => {
+        if (!selectedRoleId) return
+        const pane = recordsPane.current
+        const overview = pane?.previousElementSibling
+        if (overview && pane.getBoundingClientRect().top >= overview.getBoundingClientRect().bottom) {
+          pane.scrollIntoView({ block: 'start', inline: 'nearest' })
+        }
+      }, [selectedRoleId])
+      const instances = roles.flatMap(role => role.instances || EMPTY)
+      const tasks = new Set(snapshot.taskIds || EMPTY)
+      const openInstance = async id => {
+        try {
+          if (!runtimeRefs.navigation?.openSession || await runtimeRefs.navigation.openSession(id) === false) throw new Error()
+          setOpenError('')
+        } catch {
+          setOpenError(bi('该子会话暂无法打开。', 'This subagent session could not be opened.'))
+        }
+      }
+      return h('div', { className: 'cui-team' },
+        h(TeamFormation, { snapshot, session, generation }),
+        h('div', { className: 'cui-team-workspace' },
+          h(AccCard, { className: 'cui-team-overview', title: bi('团队总览', 'Team overview'), tone: 'cyan' },
+            h('p', { className: 'cui-team-muted' }, bi(
+              roles.length + ' 个角色 · ' + instances.length + ' 个子代理 · ' + instances.filter(row => row.status === 'running').length + ' 个工作中',
+              roles.length + ' roles · ' + instances.length + ' subagents · ' + instances.filter(row => row.status === 'running').length + ' working',
+            )),
+            roles.length ? h('ul', { className: 'cui-team-roster' }, roles.map(role => h(TeamRoleCard, {
+              key: role.id, role, selected: role.id === selectedRoleId, presets: snapshot.presets || EMPTY,
+              onSelect: () => setSelectedRoleId(role.id), onOpen: openInstance,
+            }))) : h('p', { className: 'cui-team-muted' }, bi('参谋长分派角色后，会显示在这里。', 'Roles appear here after Chief assigns them.')),
+            openError ? h('p', { className: 'cui-team-error', role: 'alert' }, openError) : null,
+          ),
+          h(AccCard, { className: 'cui-team-records-pane', title: recordsTitle, tone: 'cyan', cardRef: recordsPane },
+            selected ? h(TeamRecords, { key: selected.id, session, role: selected, tasks })
+              : h('p', { className: 'cui-team-muted' }, bi('选择成员查看记录。', 'Select a member to view records.')),
+          ),
+        ),
+      )
+    }
+
+    function TeamTab({ view }) {
+      const session = view.sessionId || ''
+      const generation = runtimeRefs.boundSessionGeneration
+      const snapshot = view.teamSnapshot?.sessionId === session ? view.teamSnapshot : null
+      React.useEffect(() => {
+        if (!session) return
+        let active = true
+        let timer
+        const poll = async () => {
+          await refreshTeam(session, generation)
+          if (active) timer = setTimeout(poll, TEAM_POLL_MS)
+        }
+        void poll()
+        return () => { active = false; clearTimeout(timer) }
+      }, [session, generation])
+      if (snapshot) return h(TeamWorkspace, { key: generation, snapshot, session, generation })
+      return h('div', { className: 'cui-team' }, h('div', { className: 'cui-team-box cui-team-row', role: 'status' },
+        !session ? bi('打开主会话后可查看团队。', 'Open a main session to see its team.')
+          : view.teamSnapshotError ? bi('团队数据加载失败。', 'Could not load team data.') : bi('正在加载团队…', 'Loading team…'),
+        session && view.teamSnapshotError ? h(Button, { onClick: () => void refreshTeam(session, generation) }, bi('重试', 'Retry')) : null,
+      ))
     }
 
     // === [module: src/client/tabs/boundaries.js] ===
@@ -80184,6 +81753,18 @@ window.__ModuleLoader__.load({
         tipMetaEn: 'Continue in New Chat',
         tipZh: '管理独立任务线、查看正在后台运行的对话，可带着进度换新对话。',
         tipEn: 'Manage independent task lines, monitor running sessions, and continue in a new chat.',
+        key: 'team',
+        icon: 'team',
+        zh: '团队',
+        en: 'Team',
+        subZh: '编制与成员',
+        subEn: 'Formation & Members',
+        tipTitleZh: '团队工作台',
+        tipTitleEn: 'Team Workspace',
+        tipMetaZh: '成员与通讯',
+        tipMetaEn: 'Members & Activity',
+        tipZh: '应用团队编制，查看成员会话与工作记录。',
+        tipEn: 'Apply a formation and inspect member sessions and records.',
       },
       {
         key: 'peers',
@@ -80451,6 +82032,7 @@ window.__ModuleLoader__.load({
             n.key === 'chief'
             || n.key === 'tasks'
             || n.key === 'missions'
+            || n.key === 'team'
             || (!view.settingsOpen && !view.themeOpen && curTabKey === n.key)
           ))
         : CUI_PRIMARY_NAV
@@ -80894,6 +82476,8 @@ window.__ModuleLoader__.load({
                 })
               : curTabKey === 'chief'
                 ? h(ChiefTab, { board, view, themeId: v3Theme })
+                : curTabKey === 'team'
+                  ? h(TeamTab, { key: view.sessionId || '', view })
                 : curTabKey === 'peers'
                   ? h(PeersTab, {
                       key: view.sessionId,
@@ -84219,8 +85803,8 @@ window.__ModuleLoader__.load({
               focusSecInput()
               return
             }
-            if (/^[1-6]$/.test(key)) {
-              const tabByDigit = ['chief', 'tasks', 'missions', 'peers', 'archive', 'extmem']
+            if (/^[1-7]$/.test(key)) {
+              const tabByDigit = ['chief', 'tasks', 'missions', 'team', 'peers', 'archive', 'extmem']
               const targetTab = tabByDigit[Number(key) - 1]
               if (targetTab) {
                 e.preventDefault()
@@ -86388,7 +87972,7 @@ window.__ModuleLoader__.load({
      * 禁止依赖：后端 Node 模块、`node:*` 内置库；禁止修改 `src/client/` 后遗漏运行 `npm run build:client`。
      * 公开 API：createClientPlugin (bundle 包装后向 `window.__ModuleLoader__.load({ id: 'dsh-chief' })` 暴露)
      * 持有状态：无 (唯一 `store`、`listeners`、`SESSION_SOURCES`、`runtimeRefs` 位于 ./store.js；禁止跨模块 `export let` 赋值)
-     * 副作用：注册 4s 状态轮询与右侧栏自动挂载定时器、绑定全局 pointerdown/Escape 关闭监听。
+     * 副作用：注册 15s 状态轮询（`BOARD_POLL_MS`）与右侧栏自动挂载定时器、绑定全局 pointerdown/Escape 关闭监听。
      * 安全边界：高权限切换 (`chief`) 与 `strategist` 操作审批弹窗强校验后端状态；`abandon/clear` 会话自动重置敏感弹窗态。
      */
 
@@ -86411,7 +87995,7 @@ window.__ModuleLoader__.load({
 
           ctx.effect(() => {
             void refresh()
-            const timer = setInterval(() => void refresh(), 4000)
+            const timer = setInterval(() => void refresh(), BOARD_POLL_MS)
             return () => clearInterval(timer)
           }, 'dsh-chief: board poll')
 

@@ -447,6 +447,7 @@ export function CuiWorkbench({
         n.key === 'chief'
         || n.key === 'tasks'
         || n.key === 'missions'
+        || n.key === 'team'
         || (!view.settingsOpen && !view.themeOpen && curTabKey === n.key)
       ))
     : CUI_PRIMARY_NAV
