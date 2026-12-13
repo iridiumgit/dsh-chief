@@ -10,17 +10,16 @@
  * this module only needs the set of role names that currently have an instance so
  * the dynamic view can report "included" roles.
  *
- * The persisted read seam is intentionally tolerant:
- *   - Prefer state-schema exports getWorkspaceTeamFormation / getWorkspaceTeamPresets
- *     when the presets module provides them (frozen cross-task contract).
- *   - Otherwise fall back to reading state.config.teamFormations / state.config.teamPresets
- *     directly, so this module keeps working before/after that module lands.
+ * The persisted read seam uses the state-schema exports
+ * getSessionTeamFormation / getGlobalTeamPresets / getGlobalTeamMembers, which
+ * already tolerate legacy and new storage shapes.
  */
 
 import {
-  getTeamMembers,
+  getGlobalTeamMembers,
+  getGlobalTeamPresets,
+  getSessionTeamFormation,
 } from '../core/state-schema.js'
-import * as stateSchema from '../core/state-schema.js'
 
 export const TEAM_OTHER_ROLE = 'other'
 const RESERVED_ROLE = /^(lead|agent|operator|user|human|chief)$/
@@ -122,40 +121,6 @@ export function synthesizeDynamicRole(rawName, requestedLabel) {
   }
 }
 
-/** Read the persisted formation for a workspace scope (tolerant seam). */
-export function getWorkspaceTeamFormation(state, scope) {
-  if (typeof stateSchema.getWorkspaceTeamFormation === 'function') {
-    try {
-      const raw = stateSchema.getWorkspaceTeamFormation(state, scope)
-      if (raw && typeof raw === 'object' && typeof raw.mode === 'string') {
-        return { mode: raw.mode === 'fixed' ? 'fixed' : 'dynamic', presetId: s(raw.presetId) }
-      }
-    } catch {}
-  }
-  const map = state && state.config && state.config.teamFormations
-  const entry = scope && map && typeof map === 'object' && Object.hasOwn(map, scope) ? map[scope] : null
-  return {
-    mode: entry && entry.mode === 'fixed' ? 'fixed' : 'dynamic',
-    presetId: entry && typeof entry.presetId === 'string' ? entry.presetId : '',
-  }
-}
-
-/** Read the team presets for a workspace scope (tolerant seam). */
-export function getWorkspaceTeamPresets(state, scope) {
-  if (typeof stateSchema.getWorkspaceTeamPresets === 'function') {
-    try {
-      const rows = stateSchema.getWorkspaceTeamPresets(state, scope)
-      if (Array.isArray(rows)) return rows
-    } catch {}
-  }
-  const cfg = state && state.config
-  if (cfg && cfg.teamPresetLibraries && scope && Array.isArray(cfg.teamPresetLibraries[scope])) {
-    return cfg.teamPresetLibraries[scope]
-  }
-  if (cfg && Array.isArray(cfg.teamPresets)) return cfg.teamPresets
-  return []
-}
-
 /** Extract a normalized member list from one preset entry (tolerant of shape). */
 function presetMembers(preset) {
   const rows = preset && Array.isArray(preset.members) ? preset.members : []
@@ -175,10 +140,14 @@ function dedupeByName(views) {
 }
 
 /**
- * Resolve the roster for a workspace scope.
+ * Resolve the roster for one session owner.
+ *
+ * Presets and the member library are the instance-wide GLOBAL stores; only the
+ * formation (dynamic/fixed choice) is per session. Two sessions inside the same
+ * workspace therefore resolve independently and never inherit each other's pick.
  *
  * @param {object} state normalized Chief state
- * @param {string} scope workspace scope id
+ * @param {string} owner current real session id (root session)
  * @param {{ instancesByRole?: Record<string, unknown> }} [opts]
  *   instancesByRole: role names that currently own >=1 live subagent instance.
  * @returns {{
@@ -187,10 +156,10 @@ function dedupeByName(views) {
  *   byName: Map<string, object>, other: object
  * }}
  */
-export function resolveTeamRoster(state, scope, opts = {}) {
-  const formation = getWorkspaceTeamFormation(state, scope)
-  const presets = getWorkspaceTeamPresets(state, scope)
-  const legacy = getTeamMembers(state, scope).map(row => normalizeRoleView(row)).filter(Boolean)
+export function resolveTeamRoster(state, owner, opts = {}) {
+  const formation = getSessionTeamFormation(state, owner)
+  const presets = getGlobalTeamPresets(state)
+  const legacy = getGlobalTeamMembers(state).map(row => normalizeRoleView(row)).filter(Boolean)
   const instanceRoles = opts && opts.instancesByRole && typeof opts.instancesByRole === 'object'
     ? Object.keys(opts.instancesByRole)
     : []

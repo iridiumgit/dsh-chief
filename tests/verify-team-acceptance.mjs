@@ -124,11 +124,12 @@ const runtime = {
   get: name => ({
     workspaceRegistry: { list: () => workspaceRows },
     agents: {
-      get: id => (id in sessionCwds ? { id, header: { cwd: sessionCwds[id] } } : null),
-      list: () => Object.keys(sessionCwds).map(id => ({ id, header: { cwd: sessionCwds[id] } })),
+      get: id => (id in sessionCwds ? { id, header: { cwd: sessionCwds[id] }, session: { header: { cwd: sessionCwds[id] } } } : null),
+      list: () => Object.keys(sessionCwds).map(id => ({ id, header: { cwd: sessionCwds[id] }, session: { header: { cwd: sessionCwds[id] } } })),
     },
     agentPresets: { list: async () => agentPresetCatalog.slice() },
     llm: { listProviders: () => [{ id: 'magpie' }, { id: 'claude-code' }] },
+    sessions: { get: id => (id in sessionCwds ? { id } : null), has: id => id in sessionCwds },
     subagents: fakeSubagents,
     agentDefaultModel: { currentSelection: () => ({ provider: 'magpie', model: 'group/4.1f' }) },
   })[name],
@@ -230,7 +231,7 @@ await checkAsync('P1 导入预览：真实 v2 文档被接受且成员数一致'
   return 'name=' + out.payload.preset.name + ' members=' + out.payload.preset.members.length
 })
 
-await checkAsync('P2 导入提交：落到 Chief 作用域配置并可被 view=team-presets 读回', async () => {
+await checkAsync('P2 导入提交：落到全局预设库并可被 view=team-presets 读回（无 session 亦可）', async () => {
   const out = await post({ action: 'team.preset.import', mode: 'new', json: shareSource, session: sessionA })
   assert.equal(out.code, 200)
   assert.ok(out.payload.imported)
@@ -238,8 +239,8 @@ await checkAsync('P2 导入提交：落到 Chief 作用域配置并可被 view=t
   const hit = findPreset(view, teamName)
   assert.ok(hit, 'imported preset missing from team-preset view')
   const state = readState()
-  const rows = ((state.config || {}).teamPresetLibraries || {})['ws-a'] || []
-  assert.ok(rows.some(row => row.name === teamName), 'preset not persisted under config.teamPresetLibraries[ws-a]')
+  const rows = Array.isArray((state.config || {}).teamPresetLibrary) ? state.config.teamPresetLibrary : []
+  assert.ok(rows.some(row => row.name === teamName), 'preset not persisted under config.teamPresetLibrary[]')
   return 'id=' + hit.id + ' revision=' + view.revision
 })
 
@@ -251,7 +252,7 @@ await checkAsync('P3 本机运行设置：保存后落盘并可重载', async ()
   const out = await post({ action: 'team.preset.save', session: sessionA, revision: view.revision, originalId: hit.id, preset })
   assert.equal(out.code, 200)
   const state = readState()
-  const rows = state.config.teamPresetLibraries['ws-a']
+  const rows = state.config.teamPresetLibrary
   const saved = rows.find(row => row.id === hit.id)
   const member = saved.members.find(m => m.name === target.name)
   assert.equal(member.modelProvider, 'magpie')
@@ -296,7 +297,7 @@ await checkAsync('P6 覆盖导入保留同名角色本机运行设置', async ()
   const out = await post({ action: 'team.preset.import', mode: 'overwrite', id: hit.id, json: shareSource, session: sessionA })
   assert.equal(out.code, 200)
   const state = readState()
-  const saved = state.config.teamPresetLibraries['ws-a'].find(row => row.id === hit.id)
+  const saved = state.config.teamPresetLibrary.find(row => row.id === hit.id)
   const keepName = (saved.members.find(m => m.name === 'frontend-dev') || saved.members[0]).name
   const member = saved.members.find(m => m.name === keepName)
   assert.equal(member.modelProvider, 'magpie')
@@ -310,38 +311,44 @@ await checkAsync('P7 固定编制：需有效预设；切换后落盘', async ()
   const view = await presetView(sessionA)
   const hit = findPreset(view, teamName)
   const bad = await post({ action: 'team.formation.set', session: sessionA, revision: view.revision, mode: 'fixed', presetId: 'preset-does-not-exist' })
-  assert.equal(bad.code, 400)
-  assert.ok(String(bad.payload.error || '').indexOf('固定编制须选择一个有效的团队预设') >= 0)
+  assert.equal(bad.code, 400, 'invalid preset id should be 400, got ' + bad.code + ' ' + JSON.stringify(bad.payload).slice(0, 120))
   const ok = await post({ action: 'team.formation.set', session: sessionA, revision: view.revision, mode: 'fixed', presetId: hit.id })
-  assert.equal(ok.code, 200)
+  assert.equal(ok.code, 200, 'valid set got ' + JSON.stringify(ok.payload).slice(0, 200) + ' revision=' + view.revision)
   assert.equal(ok.payload.formation.mode, 'fixed')
   assert.equal(ok.payload.formation.presetId, hit.id)
   const state = readState()
-  assert.equal(state.config.teamFormations['ws-a'].mode, 'fixed')
+  const bys = (state.config || {}).teamFormationsBySession || {}
+  assert.ok(bys[sessionA], 'formation 未落 teamFormationsBySession，keys=' + Object.keys(bys).join(','))
+  assert.equal(bys[sessionA].mode, 'fixed', 'mode=' + JSON.stringify(bys[sessionA]))
   return 'fixed -> ' + hit.id
 })
 
-await checkAsync('P8 工作区隔离：同一团队在 A/B 各自独立，删除互不影响', async () => {
-  const outB = await post({ action: 'team.preset.import', mode: 'new', json: shareSource, session: sessionB })
-  assert.equal(outB.code, 200)
+await checkAsync('P8 全局共享：B 工作区会话可见 A 导入的同一团队，A 删除后两边一致消失', async () => {
+  const tempName = 'P8 临时团队'
+  const tempDoc = JSON.parse(shareSource)
+  tempDoc.team = { ...(tempDoc.team || {}), name: tempName }
+  const imported = await post({ action: 'team.preset.import', mode: 'new', json: JSON.stringify(tempDoc), session: sessionA })
+  assert.equal(imported.code, 200)
   const viewB = await presetView(sessionB)
-  assert.ok(findPreset(viewB, teamName), 'B lost its own copy')
+  assert.ok(findPreset(viewB, teamName), 'B 会话看不到 A 导入的全局预设')
+  assert.ok(findPreset(viewB, tempName), 'B 会话看不到 A 新增的临时预设')
   const viewA = await presetView(sessionA)
-  const hitA = findPreset(viewA, teamName)
+  const hitA = findPreset(viewA, tempName)
   const removed = await post({ action: 'team.preset.remove', session: sessionA, revision: viewA.revision, id: hitA.id })
   assert.equal(removed.code, 200)
   const viewA2 = await presetView(sessionA)
-  assert.ok(!findPreset(viewA2, teamName), 'A still holds the removed preset')
+  assert.ok(!findPreset(viewA2, tempName), 'A still holds the removed preset')
   const viewB2 = await presetView(sessionB)
-  assert.ok(findPreset(viewB2, teamName), 'B copy vanished after A removal')
+  assert.ok(!findPreset(viewB2, tempName), '临时预设删除后 B 仍可见（全局删除语义不符）')
+  assert.ok(findPreset(viewB2, teamName), '共享主团队被误删')
   return 'A removed, B intact (A=' + viewA2.teamPresets.length + ' B=' + viewB2.teamPresets.length + ')'
 })
 
-await checkAsync('P9 未绑定工作区会话被拒（不读写任何作用域）', async () => {
+await checkAsync('P9 无绑定工作区也可预览全局预设（全局设置不再按 workspace 拒绝）', async () => {
   const out = await post({ action: 'team.preset.import', mode: 'preview', json: shareSource, session: 'session-unbound' })
-  assert.equal(out.code, 400)
-  assert.equal(out.payload.error, '当前会话未绑定 DSH 工作区。')
-  return out.payload.error
+  assert.equal(out.code, 200)
+  assert.equal(out.payload.preset.name, teamName)
+  return 'preview 无绑定 session -> 200, name=' + out.payload.preset.name
 })
 
 await checkAsync('P10 revision 并发冲突返回 409', async () => {

@@ -4,12 +4,12 @@
 import { getExternalMemoryRuntimeStatus } from '../memory/external-memory.js'
 import { extractAgentModelRef } from './chief-models.js'
 import {
-  getTeamMembers,
   normalizeTeamMember,
-  getWorkspaceTeamPresets,
-  getWorkspaceTeamFormation,
-  getWorkspaceTeamCategories,
-  getWorkspaceTeamPresetRevision,
+  getGlobalTeamPresets,
+  getGlobalTeamCategories,
+  getGlobalTeamPresetRevision,
+  getGlobalTeamMembers,
+  getSessionTeamFormation,
   TEAM_MEMBER_EFFORTS,
   redactExternalMemoryConfigForUi,
   redactTtsConfigForUi,
@@ -25,27 +25,42 @@ import {
   builtinTeamPresetSeed,
 } from './team-presets.js'
 
-/** Real provider/model catalog for the preset editor; never invents a route. */
-function buildTeamPresetCatalog(runtime) {
+/**
+ * Real provider/model catalog for the preset editor; never invents a route.
+ * Provider metadata carries only {id,name} (see LlmProviderInfo), so models must
+ * be resolved per provider through llm.listModels() — same source the host model
+ * selector uses — instead of reading a `row.models` field that never exists.
+ */
+async function buildTeamPresetCatalog(runtime) {
   const providers = []
   const models = []
+  const llm = (() => { try { return runtime && typeof runtime.get === 'function' ? runtime.get('llm') : null } catch { return null } })()
+  let rows = []
   try {
-    const llm = runtime && runtime.get('llm')
-    const rows = llm && typeof llm.listProviders === 'function' ? llm.listProviders() : []
-    for (const row of Array.isArray(rows) ? rows : []) {
-      if (!row) continue
-      const id = typeof row === 'string' ? row : row.id
-      if (!id) continue
-      providers.push({ id, label: (typeof row === 'object' && (row.label || row.name)) || id })
-      const list = typeof row === 'object' && Array.isArray(row.models) ? row.models : []
-      for (const m of list) {
+    rows = llm && typeof llm.listProviders === 'function' ? llm.listProviders() : []
+  } catch { rows = [] }
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row) continue
+    const id = typeof row === 'string' ? row : row.id
+    if (!id) continue
+    providers.push({ id, label: (typeof row === 'object' && (row.label || row.name)) || id })
+  }
+  const lists = await Promise.all(providers.map(async ({ id }) => {
+    try {
+      if (!llm || typeof llm.listModels !== 'function') return []
+      const list = await llm.listModels(id)
+      return (Array.isArray(list) ? list : []).map(m => {
         const mid = typeof m === 'string' ? m : (m && (m.id || m.model))
-        if (mid) models.push({ provider: id, id: String(mid), label: String((m && m.label) || mid) })
-      }
-    }
-  } catch {}
+        if (!mid) return null
+        return { provider: id, id: String(mid), label: String((m && (m.label || m.name)) || mid) }
+      }).filter(Boolean)
+    } catch { return [] }
+  }))
+  for (const list of lists) models.push(...list)
+  // Provider fallback only when the registry itself is empty. Models are NEVER
+  // invented: a registered provider whose listModels() is empty/rejects simply
+  // contributes no model rows, and the editor still offers host/provider default.
   if (!providers.length) providers.push({ id: 'magpie', label: 'Magpie' })
-  if (!models.length) models.push({ provider: 'magpie', id: 'group/4.1f', label: 'group/4.1f' })
   return { providers, models }
 }
 import { renderDigest } from '../memory/digest.js'
@@ -92,7 +107,6 @@ export async function handleSnapshot(ctx, req, res) {
     const rootSessionId = resolveRootSessionId(sessionId) || sessionId
     const rootSid = rootSessionId || 'global'
     if (teamRequested) {
-      const scope = ctx.resolveTeamMemberScope?.(runtime, rootSessionId) || ''
       const readBoard = ctx.loadBoard || boardForSession
       const board = rootSessionId ? readBoard(boardFileFor(rootSessionId)) : emptyBoard()
       let presets = []
@@ -100,22 +114,23 @@ export async function handleSnapshot(ctx, req, res) {
         const rows = await runtime?.get('agentPresets')?.list?.()
         if (Array.isArray(rows)) presets = rows.filter(p => p?.id && !p.broken).map(({ id, name }) => ({ id, name }))
       } catch {}
-      const formation = scope ? getWorkspaceTeamFormation(secState, scope) : { mode: 'dynamic', presetId: '' }
+      // Formation is per-session; preset/member libraries are instance-global.
+      const formation = rootSessionId ? getSessionTeamFormation(secState, rootSessionId) : { mode: 'dynamic', presetId: '' }
       let roles = []
-      if (scope && ctx.projectTeamMembers) {
+      if (rootSessionId && ctx.projectTeamMembers) {
         const instances = await ctx.getTeamRoleInstances?.(runtime, rootSessionId, {
-          board, state: secState, scope, deferRoutes: true,
+          board, state: secState, owner: rootSessionId, deferRoutes: true,
         })
-        roles = await ctx.projectTeamMembers({ state: secState, scope, instances })
+        roles = await ctx.projectTeamMembers({ state: secState, owner: rootSessionId, instances })
       }
       sendJson(res, 200, {
         ok: true,
         taskIds: (board.tasks || []).map(task => task.id),
         teamView: {
           presets,
-          canEditMembers: Boolean(scope),
-          teamPresets: scope ? getWorkspaceTeamPresets(secState, scope).map(({ id, name }) => ({ id, name })) : [],
-          formation: { ...formation, revision: scope ? getWorkspaceTeamPresetRevision(secState, scope) : 0 },
+          canEditMembers: true,
+          teamPresets: getGlobalTeamPresets(secState).map(({ id, name }) => ({ id, name })),
+          formation: { ...formation, revision: getGlobalTeamPresetRevision(secState) },
           roles,
         },
       })
@@ -148,24 +163,21 @@ export async function handleSnapshot(ctx, req, res) {
       return
     }
     if (settingsView) {
-      const scope = ctx.resolveTeamMemberScope?.(runtime, sessionId) || ''
       let agentPresets = []
       try {
         const rows = await runtime?.get('agentPresets')?.list?.()
         if (Array.isArray(rows)) agentPresets = rows.filter(p => p?.id && !p.broken).map(({ id, name }) => ({ id, name }))
       } catch {}
-      const catalog = buildTeamPresetCatalog(runtime)
+      const catalog = await buildTeamPresetCatalog(runtime)
       sendJson(res, 200, {
         ok: true,
         teamPresetView: {
-          teamPresets: scope ? getWorkspaceTeamPresets(secState, scope) : [],
-          categories: scope
-            ? getWorkspaceTeamCategories(secState, scope)
-            : [{ id: 'plugin', name: '插件内置', builtin: true }],
+          teamPresets: getGlobalTeamPresets(secState),
+          categories: getGlobalTeamCategories(secState),
           agentPresets,
           providers: catalog.providers,
-          revision: scope ? getWorkspaceTeamPresetRevision(secState, scope) : 0,
-          canEdit: Boolean(scope),
+          revision: getGlobalTeamPresetRevision(secState),
+          canEdit: true,
         },
       })
       return
@@ -507,8 +519,33 @@ export async function handleHandoff(ctx, req, res) {
   })
 }
 
+/**
+ * Whether `sessionId` is a real session the host knows about. Accepts both live
+ * sessions (sessions.get) and persisted-but-not-running sessions (sessionQuery
+ * title snapshot). Only the host can confirm the session still exists.
+ */
+async function realSessionExists(runtime, sessionId) {
+  const id = String(sessionId || '').trim()
+  if (!id) return false
+  try {
+    const sess = runtime && typeof runtime.get === 'function' ? runtime.get('sessions') : null
+    if (sess && typeof sess.get === 'function' && sess.get(id)) return true
+    if (sess && typeof sess.has === 'function' && sess.has(id)) return true
+  } catch {}
+  try {
+    const q = runtime && typeof runtime.get === 'function' ? runtime.get('sessionQuery') : null
+    if (q && typeof q.readTitleSnapshots === 'function') {
+      const ac = (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') ? AbortSignal.timeout(2500) : undefined
+      const list = await q.readTitleSnapshots([id], ac)
+      const hit = (Array.isArray(list) ? list : []).find(o => o && String(o.sessionId) === id)
+      if (hit) return hit.status === 'fulfilled' && !!hit.value
+    }
+  } catch {}
+  return false
+}
+
 export async function handleAction(ctx, req, res) {
-  const { runtime, archiveTarget, boardFileFor, boardForSession, boundaries, executeSubagentAction, makeChiefDeps, refreshSubagentTree, runAction, sendJson, readBody, markSessionActivated, requirePost } = ctx
+  const { runtime, archiveTarget, boardFileFor, boardForSession, boundaries, executeSubagentAction, makeChiefDeps, refreshSubagentTree, runAction, sendJson, readBody, markSessionActivated, requirePost, resolveRootSessionId } = ctx
   if (!requirePost(req, res)) return
   try {
     const body = await readBody(req)
@@ -520,17 +557,15 @@ export async function handleAction(ctx, req, res) {
       || actName.startsWith('team.preset.')
       || actName.startsWith('team.catalog.')
     if (isPresetAction) {
-      const scope = ctx.resolveTeamMemberScope?.(runtime, sessionId) || ''
-      if (!scope) return sendJson(res, 400, { ok: false, error: '当前会话未绑定 DSH 工作区。' })
+      // Preset/category libraries are instance-global (no session needed).
+      // Formation is per-session, keyed by the host-verified root session id so
+      // GET (snapshot), POST (formation.set) and dispatch all read the SAME key.
       const stat = loadChiefState()
-      const revision = getWorkspaceTeamPresetRevision(stat, scope)
       const bodyRevision = Number.isFinite(Number(body.revision)) ? Number(body.revision) : null
       const readOnly = actName === 'team.catalog.models' || actName === 'team.catalog.efforts' || actName === 'team.preset.export'
-      if (!readOnly && bodyRevision !== null && bodyRevision !== revision) {
-        return sendJson(res, 409, { ok: false, error: '团队预设已被其他窗口修改，请刷新后重试。', revision })
-      }
+      const ownerSessionId = (resolveRootSessionId ? (resolveRootSessionId(sessionId) || sessionId) : sessionId) || ''
       if (actName === 'team.catalog.models') {
-        const catalog = buildTeamPresetCatalog(runtime)
+        const catalog = await buildTeamPresetCatalog(runtime)
         const provider = typeof body.provider === 'string' ? body.provider : ''
         const models = provider ? catalog.models.filter(row => row.provider === provider) : catalog.models
         return sendJson(res, 200, { ok: true, provider, models, providers: catalog.providers })
@@ -539,7 +574,7 @@ export async function handleAction(ctx, req, res) {
         return sendJson(res, 200, { ok: true, efforts: Array.isArray(TEAM_MEMBER_EFFORTS) ? TEAM_MEMBER_EFFORTS.slice() : [] })
       }
       if (actName === 'team.preset.export') {
-        const hit = findTeamPreset(getWorkspaceTeamPresets(stat, scope), String(body.id || '').trim())
+        const hit = findTeamPreset(getGlobalTeamPresets(stat), String(body.id || '').trim())
         if (!hit) return sendJson(res, 404, { ok: false, error: '团队预设不存在。' })
         return sendJson(res, 200, { ok: true, json: JSON.stringify(presetToTransferDocument(hit), null, 2), name: hit.name })
       }
@@ -549,7 +584,7 @@ export async function handleAction(ctx, req, res) {
         if (!parsed.ok) return sendJson(res, 400, { ok: false, error: parsed.error })
         const preview = parsed.preset
         if (typeof body.asName === 'string' && body.asName.trim()) preview.name = body.asName.trim().slice(0, 80)
-        const existing = getWorkspaceTeamPresets(stat, scope)
+        const existing = getGlobalTeamPresets(stat)
         return sendJson(res, 200, {
           ok: true,
           preview: true,
@@ -561,30 +596,49 @@ export async function handleAction(ctx, req, res) {
           },
         })
       }
+      if (actName === 'team.formation.set' && !ownerSessionId) {
+        return sendJson(res, 400, { ok: false, error: '编队选择需要当前会话。' })
+      }
+      if (actName === 'team.formation.set' && !(await realSessionExists(runtime, ownerSessionId))) {
+        return sendJson(res, 400, { ok: false, error: '编队选择需要当前真实会话（该会话不存在或已失效）。' })
+      }
       try {
         const out = mutateChiefState(state => {
-          const rows = getWorkspaceTeamPresets(state, scope).slice()
-          state.config.teamPresetSuppressed = state.config.teamPresetSuppressed || {}
-          state.config.teamPresetCategories = state.config.teamPresetCategories || {}
-          const suppressed = Array.isArray(state.config.teamPresetSuppressed[scope]) ? state.config.teamPresetSuppressed[scope].slice() : []
-          const categories = Array.isArray(state.config.teamPresetCategories[scope]) ? state.config.teamPresetCategories[scope].slice() : []
+          // Revision CAS runs INSIDE the cross-process lock against the freshly
+          // loaded state, so two concurrent windows cannot both pass a stale check.
+          // Formation is per-session state and never touches the global library,
+          // so it neither CAS-guards nor bumps the global revision.
+          if (!readOnly && actName !== 'team.formation.set' && bodyRevision !== null) {
+            const lockedRev = getGlobalTeamPresetRevision(state)
+            if (bodyRevision !== lockedRev) {
+              const conflict = new Error('团队预设已被其他窗口修改，请刷新后重试。')
+              conflict.status = 409
+              conflict.revision = lockedRev
+              throw conflict
+            }
+          }
+          const rows = getGlobalTeamPresets(state).slice()
+          const suppressed = Array.isArray(state.config.teamPresetSuppressedGlobal) ? state.config.teamPresetSuppressedGlobal.slice() : []
+          const categories = Array.isArray(state.config.teamPresetCategoriesGlobal) ? state.config.teamPresetCategoriesGlobal.slice() : []
           const unsuppress = id => {
             const i = suppressed.indexOf(id)
             if (i >= 0) suppressed.splice(i, 1)
-            state.config.teamPresetSuppressed[scope] = suppressed
+            state.config.teamPresetSuppressedGlobal = suppressed
           }
           const bump = () => {
-            state.config.teamPresetRevisions = state.config.teamPresetRevisions || {}
-            state.config.teamPresetRevisions[scope] = getWorkspaceTeamPresetRevision(state, scope) + 1
-            return state.config.teamPresetRevisions[scope]
+            state.config.teamPresetRevision = getGlobalTeamPresetRevision(state) + 1
+            return state.config.teamPresetRevision
           }
+          // Persist the global library and re-validate every session formation
+          // against it (a removed/changed preset downgrades fixed->dynamic).
           const commit = (nextRows, removedId) => {
-            state.config.teamPresetLibraries = state.config.teamPresetLibraries || {}
-            state.config.teamPresetLibraries[scope] = nextRows
+            state.config.teamPresetLibrary = nextRows
             if (removedId && builtinTeamPresetSeed(removedId) && !suppressed.includes(removedId)) suppressed.push(removedId)
-            state.config.teamPresetSuppressed[scope] = suppressed
-            state.config.teamFormations = state.config.teamFormations || {}
-            state.config.teamFormations[scope] = normalizeTeamFormation(state.config.teamFormations[scope], nextRows)
+            state.config.teamPresetSuppressedGlobal = suppressed
+            const bySession = state.config.teamFormationsBySession && typeof state.config.teamFormationsBySession === 'object'
+              ? state.config.teamFormationsBySession : {}
+            state.config.teamFormationsBySession = Object.fromEntries(Object.entries(bySession)
+              .map(([sid, row]) => [sid, normalizeTeamFormation(row, nextRows)]))
           }
           if (actName === 'team.preset.save') {
             const preset = normalizeTeamPreset(body.preset)
@@ -602,7 +656,7 @@ export async function handleAction(ctx, req, res) {
             unsuppress(preset.id)
             if (idx >= 0) rows[idx] = preset
             else {
-              if (rows.length >= 64) throw new Error('团队预设数量已达上限。')
+              if (rows.length >= 512) throw new Error('团队预设数量已达全局上限（512）。')
               rows.push(preset)
             }
             commit(rows)
@@ -636,7 +690,7 @@ export async function handleAction(ctx, req, res) {
               return { teamPresets: rows, revision: bump(), imported: merged.id, version: parsed.version }
             }
             if (rows.some(row => row.name === preset.name)) throw new Error('已有同名团队，可选择覆盖或改名新建。')
-            if (rows.length >= 64) throw new Error('团队预设数量已达上限。')
+            if (rows.length >= 512) throw new Error('团队预设数量已达全局上限（512）。')
             rows.push(preset)
             commit(rows)
             return { teamPresets: rows, revision: bump(), imported: preset.id, version: parsed.version }
@@ -661,14 +715,22 @@ export async function handleAction(ctx, req, res) {
             const idx = categories.findIndex(row => row.id === category.id)
             if (idx >= 0) categories[idx] = { ...categories[idx], name: category.name }
             else categories.push(category)
-            state.config.teamPresetCategories[scope] = categories
+            state.config.teamPresetCategoriesGlobal = categories
             return { categories, revision: bump() }
           }
           if (actName === 'team.category.remove') {
             const id = String(body.id || '').trim()
             if (!id || id === 'plugin') throw new Error('内置分类不可删除。')
             const next = categories.filter(row => row.id !== id)
-            state.config.teamPresetCategories[scope] = next
+            state.config.teamPresetCategoriesGlobal = next
+            // Detach presets that referenced the removed category, so reusing the
+            // same category id later cannot silently re-attach the old presets.
+            let changed = false
+            const detached = rows.map(p => {
+              if (p.category === id) { changed = true; return { ...p, category: '' } }
+              return p
+            })
+            if (changed) state.config.teamPresetLibrary = detached
             return { categories: next, revision: bump() }
           }
           if (actName === 'team.formation.set') {
@@ -676,20 +738,20 @@ export async function handleAction(ctx, req, res) {
             const presetId = String(body.presetId || '').trim()
             if (mode === 'fixed' && !rows.some(row => row.id === presetId)) throw new Error('固定编制须选择一个有效的团队预设。')
             const formation = { mode, presetId: mode === 'fixed' ? presetId : '' }
-            state.config.teamFormations = state.config.teamFormations || {}
-            state.config.teamFormations[scope] = formation
-            return { formation, revision: bump() }
+            state.config.teamFormationsBySession = state.config.teamFormationsBySession || {}
+            state.config.teamFormationsBySession[ownerSessionId] = formation
+            // Per-session only: return the unchanged global revision (no bump).
+            return { formation, revision: getGlobalTeamPresetRevision(state) }
           }
           throw new Error('未知的团队预设操作。')
         })
         return sendJson(res, 200, { ok: true, ...out })
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err && err.message ? err.message : '团队预设操作失败。' })
+        const status = err && err.status === 409 ? 409 : 400
+        return sendJson(res, status, { ok: false, error: err && err.message ? err.message : '团队预设操作失败。', ...(err && err.revision !== undefined ? { revision: err.revision } : {}) })
       }
     }
     if (actName === 'team.member.save' || actName === 'team.member.remove') {
-      const scope = ctx.resolveTeamMemberScope?.(runtime, sessionId) || ''
-      if (!scope) return sendJson(res, 400, { ok: false, error: '当前会话未绑定 DSH 工作区。' })
       const originalName = typeof body.originalName === 'string' ? body.originalName.trim() : ''
       const removing = actName === 'team.member.remove'
       const member = removing ? null : normalizeTeamMember(body.member)
@@ -704,14 +766,15 @@ export async function handleAction(ctx, req, res) {
         if (error) return sendJson(res, 400, { ok: false, error })
       }
       const members = mutateChiefState(state => {
-        const rows = getTeamMembers(state, scope).slice()
+        const rows = getGlobalTeamMembers(state).slice()
         const index = rows.findIndex(row => row.name === originalName)
         if (originalName && index < 0) throw new Error('成员模板已移除或改名，请刷新后重试。')
         if (member && rows.some((row, i) => i !== index && row.name === member.name)) throw new Error('已有同名成员模板。')
         if (removing) rows.splice(index, 1)
         else if (index < 0) rows.push(member)
         else rows[index] = member
-        state.config.teamMemberLibraries[scope] = rows
+        state.config.teamMemberLibrary = rows
+        state.config.teamMemberLibraryInitialized = true
         return rows
       })
       return sendJson(res, 200, { ok: true, members })

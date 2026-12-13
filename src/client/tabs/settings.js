@@ -1883,7 +1883,7 @@ export function HandoffTab({ view, themeId = '' }) {
 
     // ---------------- TAB 6: TEAM PRESETS ----------------
     settingsTab === TEAM_PRESET_SETTINGS_TAB
-      ? h(TeamPresetsSettings, { view })
+      ? h(TeamPresetsSettings)
       : null,
   )
 }

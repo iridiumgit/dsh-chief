@@ -172,6 +172,12 @@ window.__ModuleLoader__.load({
 
     const DOCK_POLL_MS = 600
 
+    /** 看板全量快照轮询间隔。载荷约 400KB，降频以省服务端序列化开销；用户操作后由 refresh() 立即刷新。 */
+    const BOARD_POLL_MS = 15000
+
+    /** 团队页快照轮询间隔。载荷为 view=team 子集（比全量轻），但团队页常驻打开，同样按 15s 兜底；首次挂载与用户操作仍即时。 */
+    const TEAM_POLL_MS = 15000
+
     const DEFAULT_UI_SKIN = 'glass'
 
     const UI_SKIN_OPTIONS = [
@@ -5017,12 +5023,12 @@ window.__ModuleLoader__.load({
     let appliedSnapshotId = 0
     let appliedTeamSnapshotId = 0
 
-    async function call(path, init, { sessionBound = false } = {}) {
+    async function call(path, init, { sessionBound = false, instanceScoped = false } = {}) {
       const [cleanPath, query] = String(path || '').split('?')
       const teamAction = sessionBound && cleanPath === 'action'
       const snapshotView = cleanPath === 'snapshot' ? new URLSearchParams(query).get('view') : null
       const teamSnapshotRequest = snapshotView === 'team'
-      const reqSessionId = extractRequestSessionId(path, init)
+      const reqSessionId = instanceScoped ? '' : extractRequestSessionId(path, init)
       const requestId = cleanPath === 'snapshot' && (!snapshotView || teamSnapshotRequest) ? ++snapshotRequestId : 0
       const sessionGeneration = runtimeRefs.boundSessionGeneration
       const response = await fetch(API + '/' + path, {
@@ -5041,15 +5047,17 @@ window.__ModuleLoader__.load({
       const curSessionId = String(store.sessionId || '').trim()
       const sessionMatches = reqSessionId === curSessionId && sessionGeneration === runtimeRefs.boundSessionGeneration
       const lastAppliedId = teamSnapshotRequest ? appliedTeamSnapshotId : appliedSnapshotId
-      if ((!sessionMatches && (sessionBound || cleanPath === 'snapshot' || cleanPath === 'chief/view'))
-          || (requestId && requestId < lastAppliedId)) return null
-      if (teamSnapshotRequest || teamAction) {
+      if (!instanceScoped && ((!sessionMatches && (sessionBound || cleanPath === 'snapshot' || cleanPath === 'chief/view'))
+          || (requestId && requestId < lastAppliedId))) return null
+      if (instanceScoped || teamSnapshotRequest || teamAction) {
         if (!response.ok || value?.ok === false) {
           const err = new Error(value?.error || ('HTTP ' + response.status))
           err.status = response.status
           err.payload = value
           throw err
         }
+        // Shared settings responses belong to the caller, outside the active board state.
+        if (instanceScoped) return value
         if (teamSnapshotRequest) appliedTeamSnapshotId = requestId
         if (!value) return value
         if (teamSnapshotRequest && value.teamView) {
@@ -8650,8 +8658,8 @@ window.__ModuleLoader__.load({
 
     const TEAM_PRESET_SETTINGS_TAB = 'team-presets'
 
-    async function refreshTeam(sessionId) {
-      const generation = runtimeRefs.boundSessionGeneration
+    async function refreshTeam(sessionId, generation = runtimeRefs.boundSessionGeneration) {
+      if (!sessionId || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return
       try {
         const result = await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }))
         if (!result || result.teamView) return
@@ -8671,16 +8679,16 @@ window.__ModuleLoader__.load({
       return result.teamRecords
     }
 
-    async function updateTeamFormation(sessionId, formation) {
+    async function updateTeamFormation(sessionId, formation, generation = runtimeRefs.boundSessionGeneration) {
+      if (!sessionId || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return null
       const result = await call('action', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'team.formation.set', ...formation, session: sessionId, by: 'user' }),
       }, { sessionBound: true })
-      if (result && sessionId === store.sessionId) {
-        await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }).toString())
-      }
-      return result
+      if (!result || sessionId !== store.sessionId || generation !== runtimeRefs.boundSessionGeneration) return null
+      await call('snapshot?' + new URLSearchParams({ session: sessionId, view: 'team' }).toString())
+      return sessionId === store.sessionId && generation === runtimeRefs.boundSessionGeneration ? result : null
     }
 
     function openTeamPresetSettings() {
@@ -42364,33 +42372,31 @@ window.__ModuleLoader__.load({
      */
 
 
-    async function teamPresetAction(session, payload) {
+    function teamPresetAction(payload) {
       return call('action', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ by: 'user', ...payload, session: session || '' }),
-      }, { sessionBound: true })
+        body: JSON.stringify({ by: 'user', ...payload }),
+      }, { instanceScoped: true })
     }
 
     /** Load the full team-preset view for the settings page. */
-    async function loadTeamPresetView(sessionId) {
-      const params = new URLSearchParams({ view: 'team-presets' })
-      if (sessionId) params.set('session', sessionId)
-      const result = await call('snapshot?' + params.toString())
+    async function loadTeamPresetView() {
+      const result = await call('snapshot?view=team-presets', undefined, { instanceScoped: true })
       if (!result || !result.teamPresetView) throw new Error('团队预设暂不可用。')
       return result.teamPresetView
     }
 
-    function fetchTeamPresetModels(sessionId, provider = '') {
-      return teamPresetAction(sessionId, { action: 'team.catalog.models', provider })
+    function fetchTeamPresetModels(provider = '') {
+      return teamPresetAction({ action: 'team.catalog.models', provider })
     }
 
-    function fetchTeamPresetEfforts(sessionId) {
-      return teamPresetAction(sessionId, { action: 'team.catalog.efforts' })
+    function fetchTeamPresetEfforts() {
+      return teamPresetAction({ action: 'team.catalog.efforts' })
     }
 
-    function saveTeamPreset(sessionId, preset, originalId, revision) {
-      return teamPresetAction(sessionId, {
+    function saveTeamPreset(preset, originalId, revision) {
+      return teamPresetAction({
         action: 'team.preset.save',
         preset,
         originalId: originalId || '',
@@ -42398,32 +42404,32 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function removeTeamPreset(sessionId, id, revision) {
-      return teamPresetAction(sessionId, { action: 'team.preset.remove', id, revision })
+    function removeTeamPreset(id, revision) {
+      return teamPresetAction({ action: 'team.preset.remove', id, revision })
     }
 
-    function exportTeamPreset(sessionId, id) {
-      return teamPresetAction(sessionId, { action: 'team.preset.export', id })
+    function exportTeamPreset(id) {
+      return teamPresetAction({ action: 'team.preset.export', id })
     }
 
-    function importPreviewTeamPreset(sessionId, json, asName) {
-      return teamPresetAction(sessionId, { action: 'team.preset.import', mode: 'preview', json, asName })
+    function importPreviewTeamPreset(json, asName) {
+      return teamPresetAction({ action: 'team.preset.import', mode: 'preview', json, asName })
     }
 
-    function importTeamPreset(sessionId, { json, mode = 'new', asName = '', id = '', revision }) {
-      return teamPresetAction(sessionId, { action: 'team.preset.import', json, mode, asName, id, revision })
+    function importTeamPreset({ json, mode = 'new', asName = '', id = '', revision }) {
+      return teamPresetAction({ action: 'team.preset.import', json, mode, asName, id, revision })
     }
 
-    function restoreTeamPreset(sessionId, id, revision) {
-      return teamPresetAction(sessionId, { action: 'team.preset.restore', id, revision })
+    function restoreTeamPreset(id, revision) {
+      return teamPresetAction({ action: 'team.preset.restore', id, revision })
     }
 
-    function saveTeamCategory(sessionId, category, revision) {
-      return teamPresetAction(sessionId, { action: 'team.category.save', category, revision })
+    function saveTeamCategory(category, revision) {
+      return teamPresetAction({ action: 'team.category.save', category, revision })
     }
 
-    function removeTeamCategory(sessionId, id, revision) {
-      return teamPresetAction(sessionId, { action: 'team.category.remove', id, revision })
+    function removeTeamCategory(id, revision) {
+      return teamPresetAction({ action: 'team.category.remove', id, revision })
     }
 
     // === [module: src/client/../server/core/team-preset-builtins.js] ===
@@ -42981,8 +42987,7 @@ window.__ModuleLoader__.load({
 
     const TP_FLEX_ROW = { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }
 
-    function TeamPresetsSettings({ view }) {
-      const session = (view && view.sessionId) || ''
+    function TeamPresetsSettings() {
       const [state, setState] = React.useState({ status: 'loading', error: '', data: null })
       const [route, setRoute] = React.useState({ name: 'list' })
       const [draft, setDraft] = React.useState(null)
@@ -42999,7 +43004,7 @@ window.__ModuleLoader__.load({
       const reload = async () => {
         setState(s => ({ ...s, status: 'loading', error: '' }))
         try {
-          const data = await loadTeamPresetView(session)
+          const data = await loadTeamPresetView()
           setState({ status: 'ready', error: '', data })
           return data
         } catch (err) {
@@ -43008,16 +43013,15 @@ window.__ModuleLoader__.load({
         }
       }
 
-      React.useEffect(() => { void reload() }, [session])
+      React.useEffect(() => { void reload() }, [])
       React.useEffect(() => {
-        if (!session) return
-        void fetchTeamPresetModels(session, '').then(r => {
+        void fetchTeamPresetModels().then(r => {
           if (r && Array.isArray(r.models)) setCatalog(c => ({ ...c, models: r.models }))
         }).catch(() => {})
-        void fetchTeamPresetEfforts(session).then(r => {
+        void fetchTeamPresetEfforts().then(r => {
           if (r && Array.isArray(r.efforts) && r.efforts.length) setCatalog(c => ({ ...c, efforts: r.efforts }))
         }).catch(() => {})
-      }, [session])
+      }, [])
 
       const data = state.data
       const presets = (data && data.teamPresets) || []
@@ -43025,7 +43029,7 @@ window.__ModuleLoader__.load({
       const agentPresets = (data && data.agentPresets) || []
       const providers = (data && data.providers) || []
       const revision = data ? data.revision : 0
-      const canEdit = Boolean(data && data.canEdit && session)
+      const canEdit = Boolean(data && data.canEdit)
       const presentBuiltinIds = new Set(presets.filter(p => p.builtin).map(p => p.id))
 
       const run = async (fn, successMsg) => {
@@ -43071,7 +43075,7 @@ window.__ModuleLoader__.load({
         const members = (draft.members || []).filter(m => String(m.name || '').trim())
         const payload = { ...draft, members }
         const originalId = route.name === 'new' ? '' : (draft.id || route.presetId || '')
-        const result = await run(() => saveTeamPreset(session, payload, originalId, revision), bi('团队预设已保存。', 'Team preset saved.'))
+        const result = await run(() => saveTeamPreset(payload, originalId, revision), bi('团队预设已保存。', 'Team preset saved.'))
         if (result) {
           await reload()
           setDraft(null)
@@ -43092,13 +43096,13 @@ window.__ModuleLoader__.load({
       const removeMember = (index) => setDraft(d => ({ ...d, members: (d.members || []).filter((_, i) => i !== index) }))
 
       const doExport = (preset) => run(async () => {
-        const result = await exportTeamPreset(session, preset.id)
+        const result = await exportTeamPreset(preset.id)
         if (result) setExportState({ name: result.name || preset.name, json: result.json || '' })
         return result
       })
 
       const doDelete = (preset) => run(async () => {
-        const result = await removeTeamPreset(session, preset.id, revision)
+        const result = await removeTeamPreset(preset.id, revision)
         if (result) { await reload(); setNotice(bi('已删除团队预设。', 'Preset deleted.')) }
         return result
       })
@@ -43106,13 +43110,13 @@ window.__ModuleLoader__.load({
       const doRestoreSelected = () => run(async () => {
         const id = String(restoreId || '').trim()
         if (!id) return null
-        const result = await restoreTeamPreset(session, id, revision)
+        const result = await restoreTeamPreset(id, revision)
         if (result) { await reload(); setRestoreId(''); setNotice(bi('已恢复内置预设。', 'Builtin preset restored.')) }
         return result
       })
 
       const startImport = (json) => run(async () => {
-        const result = await importPreviewTeamPreset(session, json, '')
+        const result = await importPreviewTeamPreset(json, '')
         if (result && result.preset) {
           setImportState({ json, preview: result.preset, version: result.version, conflicts: result.conflicts || {}, asName: '', mode: 'new' })
         }
@@ -43121,7 +43125,7 @@ window.__ModuleLoader__.load({
 
       const confirmImport = async () => {
         if (!importState) return
-        const result = await run(() => importTeamPreset(session, {
+        const result = await run(() => importTeamPreset({
           json: importState.json, mode: importState.mode, asName: importState.asName,
           id: (importState.conflicts && importState.conflicts.id) ? importState.preview.id : '', revision,
         }), bi('团队预设已导入。', 'Preset imported.'))
@@ -43131,13 +43135,13 @@ window.__ModuleLoader__.load({
       const addCategory = () => run(async () => {
         const name = String(categoryName || '').trim()
         if (!name) return null
-        const result = await saveTeamCategory(session, { name }, revision)
+        const result = await saveTeamCategory({ name }, revision)
         if (result) { setCategoryName(''); await reload() }
         return result
       })
 
       const dropCategory = (id) => run(async () => {
-        const result = await removeTeamCategory(session, id, revision)
+        const result = await removeTeamCategory(id, revision)
         if (result) await reload()
         return result
       })
@@ -43231,7 +43235,7 @@ window.__ModuleLoader__.load({
           errorLine, noticeLine,
           h(AccCard, { open: true, title: bi('团队预设', 'Team presets'), tone: 'cyan', bodyStyle: { padding: '8px 10px 4px' } },
             toolbar,
-            !canEdit && state.status === 'ready' ? h('div', { className: 'dnb-text-3', style: { fontSize: 11.5, paddingBottom: 8, color: 'var(--dnb-text-3)'} }, bi('当前会话未绑定工作区，仅可查看。', 'Read-only: no workspace bound.')) : null,
+            !canEdit && state.status === 'ready' ? h('div', { className: 'dnb-text-3', style: { fontSize: 11.5, paddingBottom: 8, color: 'var(--dnb-text-3)'} }, bi('团队预设仅可查看。', 'Team presets are read-only.')) : null,
             filterBar,
             categoryPanel,
             h('div', null, presetRows),
@@ -46790,7 +46794,7 @@ window.__ModuleLoader__.load({
 
         // ---------------- TAB 6: TEAM PRESETS ----------------
         settingsTab === TEAM_PRESET_SETTINGS_TAB
-          ? h(TeamPresetsSettings, { view })
+          ? h(TeamPresetsSettings)
           : null,
       )
     }
@@ -49032,7 +49036,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function TeamFormation({ snapshot, session }) {
+    function TeamFormation({ snapshot, session, generation }) {
       const formation = snapshot.formation || {}
       const [draft, setDraft] = React.useState(null)
       const [pending, setPending] = React.useState(false)
@@ -49046,12 +49050,15 @@ window.__ModuleLoader__.load({
         setPending(true)
         setError('')
         try {
-          const result = await updateTeamFormation(session, { ...next, revision: formation.revision ?? snapshot.revision })
+          const revision = formation.revision ?? snapshot.revision
+          const result = await updateTeamFormation(session, { ...next, revision }, generation)
           if (result) setDraft(null)
         } catch (err) {
-          setError(err.message || bi('编制更新失败。', 'Could not update formation.'))
+          if (generation === runtimeRefs.boundSessionGeneration) {
+            setError(err.message || bi('编制更新失败。', 'Could not update formation.'))
+          }
         } finally {
-          setPending(false)
+          if (generation === runtimeRefs.boundSessionGeneration) setPending(false)
         }
       }
       return h(AccCard, { title: bi('组队模式', 'Team formation'), tone: 'cyan',
@@ -49197,7 +49204,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function TeamWorkspace({ snapshot, session }) {
+    function TeamWorkspace({ snapshot, session, generation }) {
       const [selectedRoleId, setSelectedRoleId] = React.useState('')
       const recordsPane = React.useRef(null)
       const [openError, setOpenError] = React.useState('')
@@ -49226,7 +49233,7 @@ window.__ModuleLoader__.load({
         }
       }
       return h('div', { className: 'cui-team' },
-        h(TeamFormation, { snapshot, session }),
+        h(TeamFormation, { snapshot, session, generation }),
         h('div', { className: 'cui-team-workspace' },
           h(AccCard, { className: 'cui-team-overview', title: bi('团队总览', 'Team overview'), tone: 'cyan' },
             h('p', { className: 'cui-team-muted' }, bi(
@@ -49249,23 +49256,24 @@ window.__ModuleLoader__.load({
 
     function TeamTab({ view }) {
       const session = view.sessionId || ''
+      const generation = runtimeRefs.boundSessionGeneration
       const snapshot = view.teamSnapshot?.sessionId === session ? view.teamSnapshot : null
       React.useEffect(() => {
         if (!session) return
         let active = true
         let timer
         const poll = async () => {
-          await refreshTeam(session)
-          if (active) timer = setTimeout(poll, 4000)
+          await refreshTeam(session, generation)
+          if (active) timer = setTimeout(poll, TEAM_POLL_MS)
         }
         void poll()
         return () => { active = false; clearTimeout(timer) }
-      }, [session])
-      if (snapshot) return h(TeamWorkspace, { key: session, snapshot, session })
+      }, [session, generation])
+      if (snapshot) return h(TeamWorkspace, { key: generation, snapshot, session, generation })
       return h('div', { className: 'cui-team' }, h('div', { className: 'cui-team-box cui-team-row', role: 'status' },
         !session ? bi('打开主会话后可查看团队。', 'Open a main session to see its team.')
           : view.teamSnapshotError ? bi('团队数据加载失败。', 'Could not load team data.') : bi('正在加载团队…', 'Loading team…'),
-        session && view.teamSnapshotError ? h(Button, { onClick: () => void refreshTeam(session) }, bi('重试', 'Retry')) : null,
+        session && view.teamSnapshotError ? h(Button, { onClick: () => void refreshTeam(session, generation) }, bi('重试', 'Retry')) : null,
       ))
     }
 
@@ -76774,7 +76782,7 @@ window.__ModuleLoader__.load({
      * 禁止依赖：后端 Node 模块、`node:*` 内置库；禁止修改 `src/client/` 后遗漏运行 `npm run build:client`。
      * 公开 API：createClientPlugin (bundle 包装后向 `window.__ModuleLoader__.load({ id: 'dsh-chief' })` 暴露)
      * 持有状态：无 (唯一 `store`、`listeners`、`SESSION_SOURCES`、`runtimeRefs` 位于 ./store.js；禁止跨模块 `export let` 赋值)
-     * 副作用：注册 4s 状态轮询与右侧栏自动挂载定时器、绑定全局 pointerdown/Escape 关闭监听。
+     * 副作用：注册 15s 状态轮询（`BOARD_POLL_MS`）与右侧栏自动挂载定时器、绑定全局 pointerdown/Escape 关闭监听。
      * 安全边界：高权限切换 (`chief`) 与 `strategist` 操作审批弹窗强校验后端状态；`abandon/clear` 会话自动重置敏感弹窗态。
      */
 
@@ -76796,7 +76804,7 @@ window.__ModuleLoader__.load({
 
           ctx.effect(() => {
             void refresh()
-            const timer = setInterval(() => void refresh(), 4000)
+            const timer = setInterval(() => void refresh(), BOARD_POLL_MS)
             return () => clearInterval(timer)
           }, 'dsh-chief: board poll')
 

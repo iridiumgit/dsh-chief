@@ -1,11 +1,18 @@
 /**
  * Team preset records, formation and the share document (dsh-agent-team-preset).
  *
- * Storage lives in Chief state under the DSH workspace scope:
- *   config.teamPresetLibraries[scope]   preset[]
- *   config.teamPresetCategories[scope]  { id, name, builtin }[]
- *   config.teamFormations[scope]        { mode: 'dynamic'|'fixed', presetId }
- *   config.teamPresetRevisions[scope]   number (optimistic concurrency)
+ * Storage lives in Chief state as INSTANCE-GLOBAL libraries plus a PER-SESSION
+ * formation (shared across every DSH workspace):
+ *   config.teamPresetLibrary                 preset[]
+ *   config.teamPresetCategoriesGlobal        { id, name, builtin }[]
+ *   config.teamPresetSuppressedGlobal        string[]  (removed builtin seeds)
+ *   config.teamPresetRevision                number    (optimistic concurrency)
+ *   config.teamMemberLibrary                 member[]
+ *   config.teamFormationsBySession[sessionId] { mode: 'dynamic'|'fixed', presetId }
+ * Legacy per-workspace maps (config.teamPresetLibraries[scope] etc.) are merged
+ * into the global set once by state-schema normalizeState and preserved as a
+ * read-back snapshot (config.teamStoresLegacySnapshot); old formations move to
+ * config.teamFormationsLegacy and are never auto-activated.
  *
  * The shipped seeds are generated into team-preset-builtins.js from
  * dsh-agent-team-presets 0.4.0; the runtime never reads the installed plugin.
