@@ -1833,7 +1833,7 @@ export function CuiWorkbench({
                 className: 'cui-diy-nav-act-btn',
                 'data-cui-nav-preset': 'minimal',
                 onClick: () => saveCustomNavIcons(
-                  { primary: ['chief', 'tasks', 'missions'], tools: ['settings'] },
+                  { primary: ['chief', 'tasks', 'missions', 'team'], tools: ['settings'] },
                   { noticeText: '✦ 已套用精简 4 图标布局' },
                 ),
               }, bi('精简', 'Min')),

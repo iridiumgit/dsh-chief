@@ -1980,7 +1980,7 @@ window.__ModuleLoader__.load({
     const UI_EXPERIENCE_MODE_KEY = 'dsh-chief:ui-experience-mode'
     const CUSTOM_NAV_ICONS_KEY = 'dsh-chief:custom-nav-icons'
 
-    const CUI_ALL_PRIMARY_NAV_KEYS = ['chief', 'tasks', 'missions', 'peers', 'archive', 'extmem']
+    const CUI_ALL_PRIMARY_NAV_KEYS = ['chief', 'tasks', 'missions', 'team', 'peers', 'archive', 'extmem']
     const CUI_ALL_TOOL_NAV_KEYS = ['boundaries', 'extensions', 'portability', 'theme', 'settings']
 
     function readSavedHostGlass() {
@@ -50539,6 +50539,7 @@ window.__ModuleLoader__.load({
               { key: 'chief', zh: '主页', en: 'Home', locked: true },
               { key: 'tasks', zh: '任务', en: 'Tasks' },
               { key: 'missions', zh: '任务线', en: 'Task Lines' },
+              { key: 'team', zh: '团队', en: 'Team' },
               { key: 'peers', zh: '协同', en: 'Peers' },
               { key: 'archive', zh: '资料', en: 'Docs' },
               { key: 'extmem', zh: '记忆', en: 'Memory' },
@@ -83418,7 +83419,7 @@ window.__ModuleLoader__.load({
                     className: 'cui-diy-nav-act-btn',
                     'data-cui-nav-preset': 'minimal',
                     onClick: () => saveCustomNavIcons(
-                      { primary: ['chief', 'tasks', 'missions'], tools: ['settings'] },
+                      { primary: ['chief', 'tasks', 'missions', 'team'], tools: ['settings'] },
                       { noticeText: '✦ 已套用精简 4 图标布局' },
                     ),
                   }, bi('精简', 'Min')),

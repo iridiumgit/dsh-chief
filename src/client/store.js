@@ -28,7 +28,7 @@ const CLAUDE_FONT_STORAGE_KEY = 'dsh-chief:claude-font'
 const UI_EXPERIENCE_MODE_KEY = 'dsh-chief:ui-experience-mode'
 const CUSTOM_NAV_ICONS_KEY = 'dsh-chief:custom-nav-icons'
 
-export const CUI_ALL_PRIMARY_NAV_KEYS = ['chief', 'tasks', 'missions', 'peers', 'archive', 'extmem']
+export const CUI_ALL_PRIMARY_NAV_KEYS = ['chief', 'tasks', 'missions', 'team', 'peers', 'archive', 'extmem']
 export const CUI_ALL_TOOL_NAV_KEYS = ['boundaries', 'extensions', 'portability', 'theme', 'settings']
 
 export function readSavedHostGlass() {

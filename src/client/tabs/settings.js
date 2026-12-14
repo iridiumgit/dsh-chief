@@ -474,6 +474,7 @@ export function HandoffTab({ view, themeId = '' }) {
           { key: 'chief', zh: '主页', en: 'Home', locked: true },
           { key: 'tasks', zh: '任务', en: 'Tasks' },
           { key: 'missions', zh: '任务线', en: 'Task Lines' },
+          { key: 'team', zh: '团队', en: 'Team' },
           { key: 'peers', zh: '协同', en: 'Peers' },
           { key: 'archive', zh: '资料', en: 'Docs' },
           { key: 'extmem', zh: '记忆', en: 'Memory' },
